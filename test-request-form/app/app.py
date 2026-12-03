@@ -23,6 +23,7 @@ import threading
 import urllib.parse
 import urllib.request
 import base64
+import logging
 from datetime import datetime, date
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -31,10 +32,12 @@ from flask import (Flask, jsonify, request, send_from_directory, send_file,
                    abort)
 from werkzeug.utils import secure_filename
 
+import winutil
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ---------------------------------------------------------------- 設定
-cfg = configparser.ConfigParser()
+cfg = configparser.ConfigParser(interpolation=None)
 cfg_path = os.path.join(BASE_DIR, "config.ini")
 if not os.path.exists(cfg_path):
     cfg_path = os.path.join(BASE_DIR, "config.example.ini")
@@ -47,15 +50,36 @@ def c(section, key, default=""):
 
 HOST = c("server", "host", "0.0.0.0")
 PORT = int(c("server", "port", "8080"))
-BASE_URL = c("server", "base_url", f"http://localhost:{PORT}").rstrip("/")
+AUTO_IP = c("server", "auto_ip", "true").lower() in ("1", "true", "yes", "on")
+BASE_URL = c("server", "base_url", "auto").rstrip("/")
+if AUTO_IP or BASE_URL in ("", "auto"):
+    _url = f"http://{winutil.local_ip()}" + ("" if PORT == 80 else f":{PORT}")
+    if _url != BASE_URL and os.path.basename(cfg_path) == "config.ini":
+        # 這台機器的 IP 變了：自動更新 config.ini 與 URL.txt
+        with open(cfg_path, encoding="utf-8") as _f:
+            _txt = _f.read()
+        _txt = re.sub(r"(?m)^base_url\s*=.*$", f"base_url = {_url}", _txt)
+        with open(cfg_path, "w", encoding="utf-8") as _f:
+            _f.write(_txt)
+    BASE_URL = _url
+try:
+    with open(os.path.join(os.path.dirname(BASE_DIR), "URL.txt"), "w", encoding="utf-8-sig") as _f:
+        _f.write(f"送測申請單系統 連線網址：\r\n{BASE_URL}\r\n")
+except OSError:
+    pass
 DB_PATH = os.path.join(BASE_DIR, c("server", "db_file", "data/test_requests.db"))
 UPLOAD_DIR = os.path.join(BASE_DIR, c("server", "upload_dir", "data/uploads"))
 MAX_UPLOAD_MB = int(c("server", "max_upload_mb", "50"))
 
 APPLY_DEPTS = [d.strip() for d in c("departments", "apply", "產品管理部,產品研發部").split(",") if d.strip()]
 QA_DEPT = c("departments", "qa", "產品驗證部")
+QA_DEPT_MATCH = [d.strip() for d in c("departments", "qa_match", QA_DEPT).split(",") if d.strip()]
 QA_EXTRA_MAILS = [m.strip() for m in c("departments", "qa_extra_mails", "").split(",") if m.strip()]
 
+DIR_SOURCE = c("directory", "source", "csv").lower()          # ad / csv
+DIR_ID_ATTR = c("directory", "id_attr", "employeeID")
+DIR_REFRESH_HOURS = float(c("directory", "refresh_hours", "6") or 6)
+DIR_JSON = os.path.join(BASE_DIR, "data", "directory.json")
 EMPLOYEE_CSV = os.path.join(BASE_DIR, c("directory", "employee_csv", "employees.csv"))
 
 SHAREPOINT_FOLDER_URL = c("sharepoint", "folder_url", "")
@@ -136,37 +160,83 @@ def next_req_no(conn, today: date):
 
 
 # ---------------------------------------------------------------- 通訊錄
-_emp_cache = {"mtime": None, "rows": []}
+_emp_cache = {"key": None, "rows": []}
+
+
+def _load_csv():
+    rows = []
+    for enc in ("utf-8-sig", "cp950"):
+        try:
+            with open(EMPLOYEE_CSV, encoding=enc, newline="") as f:
+                for r in csv.DictReader(f):
+                    r = {k.strip(): (v or "").strip() for k, v in r.items() if k}
+                    if r.get("員工編號"):
+                        rows.append({"id": r.get("員工編號"), "account": "", "name": r.get("姓名", ""),
+                                     "dept": r.get("部門", ""), "email": r.get("Email", ""), "title": ""})
+            return rows
+        except UnicodeDecodeError:
+            rows = []
+    return rows
 
 
 def load_employees():
-    """employees.csv 欄位：員工編號,姓名,部門,Email（第一列為標題）。檔案更新會自動重新讀取。"""
-    if not os.path.exists(EMPLOYEE_CSV):
+    """通訊錄：source=ad 讀 data/directory.json（由 AD 定期同步），否則讀 employees.csv。檔案變動自動重讀。"""
+    path = DIR_JSON if DIR_SOURCE == "ad" else EMPLOYEE_CSV
+    if not os.path.exists(path):
         return []
-    mtime = os.path.getmtime(EMPLOYEE_CSV)
-    if _emp_cache["mtime"] != mtime:
-        rows = []
-        for enc in ("utf-8-sig", "cp950"):
-            try:
-                with open(EMPLOYEE_CSV, encoding=enc, newline="") as f:
-                    for r in csv.DictReader(f):
-                        r = {k.strip(): (v or "").strip() for k, v in r.items() if k}
-                        if r.get("員工編號"):
-                            rows.append({"id": r.get("員工編號"), "name": r.get("姓名", ""),
-                                         "dept": r.get("部門", ""), "email": r.get("Email", "")})
-                break
-            except UnicodeDecodeError:
-                rows = []
-        _emp_cache.update(mtime=mtime, rows=rows)
+    key = (path, os.path.getmtime(path))
+    if _emp_cache["key"] != key:
+        if DIR_SOURCE == "ad":
+            with open(path, encoding="utf-8-sig") as f:
+                rows = json.load(f).get("users", [])
+        else:
+            rows = _load_csv()
+        _emp_cache.update(key=key, rows=rows)
     return _emp_cache["rows"]
 
 
 def find_employee(emp_id):
-    emp_id = (emp_id or "").strip().upper()
+    q = (emp_id or "").strip().upper()
+    if not q:
+        return None
     for e in load_employees():
-        if e["id"].upper() == emp_id:
+        if e["id"].upper() == q or (e.get("account") or "").upper() == q or (e.get("email") or "").upper() == q:
             return e
     return None
+
+
+def is_qa(e):
+    return any(m == e.get("dept") or m in (e.get("dept") or "") for m in QA_DEPT_MATCH)
+
+
+def sync_directory():
+    """從 AD 抓通訊錄存成 data/directory.json。"""
+    if DIR_SOURCE != "ad":
+        return False, "通訊錄來源不是 AD"
+    res = winutil.ad_query("users", c("directory", "ad_server"), c("directory", "ad_user"),
+                           winutil.unprotect(c("directory", "ad_password")))
+    if not res.get("ok"):
+        app.logger.error("AD 通訊錄同步失敗：%s", res.get("error"))
+        return False, res.get("error")
+    users = winutil.normalize_users(res.get("users") or [], DIR_ID_ATTR)
+    if not users:
+        return False, "AD 回傳 0 筆"
+    tmp = DIR_JSON + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"synced_at": now_str(), "domain": res.get("domain"), "users": users}, f, ensure_ascii=False)
+    os.replace(tmp, DIR_JSON)
+    app.logger.info("AD 通訊錄同步完成：%d 人", len(users))
+    return True, len(users)
+
+
+def _sync_loop():
+    import time
+    while True:
+        try:
+            sync_directory()
+        except Exception:  # noqa
+            app.logger.exception("AD 通訊錄同步例外")
+        time.sleep(max(DIR_REFRESH_HOURS, 0.25) * 3600)
 
 
 # ---------------------------------------------------------------- Email
@@ -189,23 +259,38 @@ def send_mail(to_list, subject, html):
     msg.set_content("請使用支援 HTML 的郵件軟體檢視此信。")
     msg.add_alternative(html, subtype="html")
     try:
-        host, port = c("smtp", "host"), int(c("smtp", "port", "587"))
-        security = c("smtp", "security", "starttls").lower()
-        if security == "ssl":
-            s = smtplib.SMTP_SSL(host, port, timeout=30)
-        else:
-            s = smtplib.SMTP(host, port, timeout=30)
-            if security == "starttls":
-                s.starttls()
-        user = c("smtp", "username")
-        if user:
-            s.login(user, c("smtp", "password"))
-        s.send_message(msg)
-        s.quit()
+        smtp_send(msg)
         return True, "已寄出"
     except Exception as e:  # noqa
         app.logger.exception("寄信失敗")
         return False, f"寄信失敗：{e}"
+
+
+def smtp_send(msg, host=None, port=None, security=None, user=None, password=None):
+    """security: auto（伺服器支援就 STARTTLS）/ starttls / ssl / none"""
+    host = host or c("smtp", "host")
+    port = int(port or c("smtp", "port", "25"))
+    security = (security or c("smtp", "security", "auto")).lower()
+    user = c("smtp", "username") if user is None else user
+    if password is None:
+        password = winutil.unprotect(c("smtp", "password_enc")) or c("smtp", "password")
+    if security == "ssl":
+        s = smtplib.SMTP_SSL(host, port, timeout=30)
+    else:
+        s = smtplib.SMTP(host, port, timeout=30)
+        s.ehlo()
+        if security == "starttls" or (security == "auto" and s.has_extn("starttls")):
+            s.starttls()
+            s.ehlo()
+    try:
+        if user:
+            s.login(user, password)
+        s.send_message(msg)
+    finally:
+        try:
+            s.quit()
+        except Exception:  # noqa
+            pass
 
 
 def send_mail_async(to_list, subject, html):
@@ -228,7 +313,7 @@ def mail_table(rows):
 
 
 def notify_qa_new(r):
-    qa = [e["email"] for e in load_employees() if e["dept"] == QA_DEPT] + QA_EXTRA_MAILS
+    qa = [e["email"] for e in load_employees() if is_qa(e)] + QA_EXTRA_MAILS
     link = req_link(r["req_no"])
     html = f"""<div style='font-family:Microsoft JhengHei,Arial'>
 <p>產品驗證部 各位同仁好，</p>
@@ -399,20 +484,24 @@ def api_config():
 @app.get("/api/employees")
 def api_employees():
     q = (request.args.get("q") or "").strip().lower()
-    dept = request.args.get("dept")
     rows = load_employees()
-    if dept:
-        depts = dept.split(",")
-        rows = [e for e in rows if e["dept"] in depts]
+    if request.args.get("qa"):
+        rows = [e for e in rows if is_qa(e)]
     if q:
-        rows = [e for e in rows if q in e["id"].lower() or q in e["name"].lower()]
-    return jsonify(rows[:500])
+        rows = [e for e in rows if q in e["id"].lower() or q in e["name"].lower()
+                or q in (e.get("account") or "").lower()]
+    return jsonify(rows[:3000])
 
 
 @app.get("/api/employees/<emp_id>")
 def api_employee(emp_id):
     e = find_employee(emp_id)
     return (jsonify(e), 200) if e else (jsonify(error="查無此員工編號"), 404)
+
+
+@app.get("/api/health")
+def api_health():
+    return jsonify(ok=True, base_url=BASE_URL, employees=len(load_employees()), directory=DIR_SOURCE)
 
 
 @app.get("/api/next-no")
@@ -631,8 +720,18 @@ init_db()
 
 if __name__ == "__main__":
     if "--prod" in sys.argv:
+        from logging.handlers import RotatingFileHandler
+        os.makedirs(os.path.join(BASE_DIR, "data"), exist_ok=True)
+        h = RotatingFileHandler(os.path.join(BASE_DIR, "data", "server.log"), maxBytes=2_000_000,
+                                backupCount=3, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        for lg in (logging.getLogger(), app.logger):
+            lg.addHandler(h)
+            lg.setLevel(logging.INFO)
+        if DIR_SOURCE == "ad":
+            threading.Thread(target=_sync_loop, daemon=True).start()
         from waitress import serve
-        print(f"送測申請系統啟動：http://{HOST}:{PORT}  （對外網址 {BASE_URL}）")
+        app.logger.info("送測申請系統啟動：%s:%s（對外網址 %s）", HOST, PORT, BASE_URL)
         serve(app, host=HOST, port=PORT, threads=8)
     else:
         app.run(host=HOST, port=PORT, debug=False)

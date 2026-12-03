@@ -125,9 +125,10 @@ function statusBadge(r) {
 /* ---------- 通訊錄 ---------- */
 async function loadDirectory() {
   try {
-    const apply = await api('/api/employees?dept=' + encodeURIComponent(CFG.apply_depts.join(',')));
-    $('#emp-apply').innerHTML = apply.map(e => `<option value="${esc(e.id)}">${esc(e.name)}　${esc(e.dept)}</option>`).join('');
-    const qa = await api('/api/employees?dept=' + encodeURIComponent(CFG.qa_dept));
+    const all = await api('/api/employees');
+    $('#emp-apply').innerHTML = all.map(e => `<option value="${esc(e.id)}">${esc(e.name)}　${esc(e.dept)}</option>`).join('');
+    let qa = await api('/api/employees?qa=1');
+    if (!qa.length) qa = all;
     $('#emp-qa').innerHTML = qa.map(e => `<option value="${esc(e.id)}">${esc(e.name)}</option>`).join('');
   } catch (e) { console.warn(e); }
 }
@@ -142,7 +143,8 @@ function bindEmpLookup(idEl, nameEl, emailEl, deptEl) {
       const e = await api('/api/employees/' + encodeURIComponent(idEl.value));
       nameEl.value = e.name;
       if (emailEl) emailEl.value = e.email || '';
-      if (deptEl && e.dept && [...deptEl.options].some(o => o.value === e.dept)) deptEl.value = e.dept;
+      const opt = deptEl && e.dept && [...deptEl.options].find(o => o.value === e.dept || e.dept.includes(o.value));
+      if (opt) deptEl.value = opt.value;
       idEl.dataset.found = '1';
       nameEl.readOnly = true;
       if (emailEl) emailEl.readOnly = !!e.email;
