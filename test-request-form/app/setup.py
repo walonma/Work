@@ -468,7 +468,7 @@ def install():
         "qa": g(cp, "departments", "qa", "產品驗證部"),
         "qa_match": g(cp, "departments", "qa_match", "") or g(cp, "departments", "qa", "產品驗證部"),
         "qa_extra_mails": g(cp, "departments", "qa_extra_mails"),
-        "qa_members": g(cp, "departments", "qa_members", "raye.chen,rollin.liang,wei.tsai,cheng.jiang,allen"),
+        "qa_members": g(cp, "departments", "qa_members", "raye.lee,rollin.liang,wei.tsai,cheng.jiang,allen"),
         "sp_folder": g(cp, "sharepoint", "folder_url"),
         "sp_upload": g(cp, "sharepoint", "upload_enabled", "false"),
         "sp_tenant": g(cp, "sharepoint", "tenant_id"),

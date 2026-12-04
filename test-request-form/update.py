@@ -19,7 +19,8 @@ APP = os.path.join(ROOT, "app")
 CFG = os.path.join(APP, "config.ini")
 TASK = "TestRequestForm"
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
-QA_MEMBERS_ADD = ["raye.chen", "rollin.liang", "wei.tsai", "cheng.jiang", "allen"]
+QA_MEMBERS_FIX = {"raye.chen": "raye.lee"}   # 更正先前設錯的帳號
+QA_MEMBERS_ADD = ["raye.lee", "rollin.liang", "wei.tsai", "cheng.jiang", "allen"]
 
 
 def run(cmd):
@@ -73,6 +74,7 @@ def main():
         m = re.search(r"(?m)^qa_members\s*=(.*)$", txt)
         if m:
             cur = [x.strip() for x in m.group(1).split(",") if x.strip()]
+            cur = [QA_MEMBERS_FIX.get(x.lower(), x) for x in cur]
             merged = cur + [x for x in QA_MEMBERS_ADD if x.lower() not in [c.lower() for c in cur]]
             txt = txt[:m.start()] + "qa_members = " + ",".join(merged) + txt[m.end():]
         else:
