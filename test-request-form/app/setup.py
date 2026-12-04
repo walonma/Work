@@ -501,7 +501,7 @@ def install():
         "mgr_sw": g(cp, "approval", "mgr_sw", "tony.jiang,nick.hsiao"),
         "mgr_hw": g(cp, "approval", "mgr_hw", "tony.jiang,ron.tsai"),
         "mgr_me": g(cp, "approval", "mgr_me", "tony.jiang,cs.chen"),
-        "mgr_other": g(cp, "approval", "mgr_other", "tony.jiang"),
+        "mgr_other": g(cp, "approval", "mgr_other", "tony.jiang,raye.lee,walon.ma"),
     }
     step_network(st, cp)
     step_directory(st, cp)

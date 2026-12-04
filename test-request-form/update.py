@@ -35,7 +35,7 @@ pm_other = walon.ma,zach.lin
 mgr_sw = tony.jiang,nick.hsiao
 mgr_hw = tony.jiang,ron.tsai
 mgr_me = tony.jiang,cs.chen
-mgr_other = tony.jiang
+mgr_other = tony.jiang,raye.lee,walon.ma
 
 """
 QA_MEMBERS_FIX = {"raye.chen": "raye.lee"}   # 更正先前設錯的帳號
@@ -105,6 +105,10 @@ def main():
             else:
                 txt += "\n[departments]\n" + line
         # 新增的設定區段：機種清單、簽核流程
+        # 影響屬性「其他」的申請部門主管：舊版只有 tony.jiang
+        txt, nfix = re.subn(r"(?m)^mgr_other\s*=\s*tony\.jiang\s*$", "mgr_other = tony.jiang,raye.lee,walon.ma", txt)
+        if nfix:
+            ok("設定已更新：影響屬性「其他」的申請部門主管 = tony.jiang, raye.lee, walon.ma")
         if "[approval]" not in txt:
             pos = txt.find("[sharepoint]")
             txt = (txt[:pos] + NEW_SECTIONS + txt[pos:]) if pos >= 0 else (txt.rstrip() + "\n\n" + NEW_SECTIONS)
