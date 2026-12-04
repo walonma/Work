@@ -123,10 +123,25 @@ function statusBadge(r) {
 }
 
 /* ---------- 通訊錄 ---------- */
+let EMPS = [];
+const empLabel = e => `${e.name}（${e.id}）`;
+/** 由輸入文字找員工：清單選項「姓名（編號）」、完整姓名（唯一）、編號、帳號或 Email */
+function resolveEmp(text) {
+  const t = (text || '').trim();
+  if (!t) return null;
+  const up = t.toUpperCase();
+  let hit = EMPS.find(e => empLabel(e) === t);
+  if (hit) return hit;
+  const byName = EMPS.filter(e => e.name === t || e.name.split(/\s+/).includes(t));
+  if (byName.length === 1) return byName[0];
+  return EMPS.find(e => e.id.toUpperCase() === up || (e.account || '').toUpperCase() === up
+                        || (e.email || '').toUpperCase() === up) || null;
+}
 async function loadDirectory() {
   try {
     const all = await api('/api/employees');
-    $('#emp-apply').innerHTML = all.map(e => `<option value="${esc(e.id)}">${esc(e.name)}　${esc(e.dept)}</option>`).join('');
+    EMPS = all;
+    $('#emp-apply').innerHTML = all.map(e => `<option value="${esc(empLabel(e))}">${esc(e.dept)}</option>`).join('');
     let qa = await api('/api/employees?qa=1');
     if (!qa.length) qa = all;
     $('#emp-qa').innerHTML = qa.map(e => `<option value="${esc(e.id)}">${esc(e.name)}</option>`).join('');
@@ -181,13 +196,15 @@ async function renderForm(no) {
     <form id="f" class="grid" autocomplete="off">
       <div><label>申請部門 <span class="req">*</span></label>
         <select name="dept">${CFG.apply_depts.map(d => `<option ${d === r.dept ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></div>
-      <div><label>送測人員 員工編號 <span class="req">*</span></label>
-        <input name="applicant_id" list="emp-apply" value="${esc(r.applicant_id)}" placeholder="下拉選擇或輸入員工編號" required>
-        <div class="hint">從公司通訊錄選取，或直接輸入員工編號後自動帶出姓名</div></div>
-      <div><label>送測人員 姓名 <span class="req">*</span></label>
-        <input name="applicant_name" value="${esc(r.applicant_name)}" required ${editing ? 'readonly' : ''}></div>
-      <div><label>送測人員 Email（結果通知用）</label>
-        <input name="applicant_email" type="email" value="${esc(r.applicant_email)}" ${editing && r.applicant_email ? 'readonly' : ''}></div>
+      <div><label>送測人員 <span class="req">*</span></label>
+        <input id="applicant" list="emp-apply" value="${esc(r.applicant_name ? (r.applicant_id ? `${r.applicant_name}（${r.applicant_id}）` : r.applicant_name) : '')}"
+               placeholder="輸入姓名，從清單選取" required>
+        <input type="hidden" name="applicant_id" value="${esc(r.applicant_id)}">
+        <div class="hint" id="applicant-hint">輸入姓名後從公司通訊錄清單選取</div></div>
+      <div class="manual" style="display:none"><label>送測人員 姓名 <span class="req">*</span></label>
+        <input name="applicant_name" value="${esc(r.applicant_name)}" required></div>
+      <div class="manual" style="display:none"><label>送測人員 Email（結果通知用）</label>
+        <input name="applicant_email" type="email" value="${esc(r.applicant_email)}"></div>
       <div class="full"><label>送測項目 <span class="req">*</span></label>
         <input name="item" value="${esc(r.item)}" required placeholder="例：韌體功能驗證 / 墨水相容性測試"></div>
       <div><label>版本</label><input name="version" value="${esc(r.version)}" placeholder="例：v1.2.3"></div>
@@ -204,11 +221,37 @@ async function renderForm(no) {
     ${editing ? '' : `<p class="hint">送出後系統會 EMAIL 通知${esc(CFG.qa_dept)}所有同仁。${CFG.mail_enabled ? '' : '（目前郵件功能尚未啟用）'}</p>`}
   </div>`;
   const f = $('#f');
-  bindEmpLookup(f.applicant_id, f.applicant_name, f.applicant_email, f.dept);
-  if (editing) f.applicant_id.addEventListener('input', () => { f.applicant_name.readOnly = false; f.applicant_email.readOnly = false; });
-  $('#reset')?.addEventListener('click', () => { f.reset(); f.applicant_name.readOnly = false; f.applicant_email.readOnly = false; });
+  const ap = $('#applicant');
+  const showManual = on => f.querySelectorAll('.manual').forEach(el => el.style.display = on ? '' : 'none');
+  const setEmp = (e, jump) => {
+    f.applicant_id.value = e.id; f.applicant_name.value = e.name; f.applicant_email.value = e.email || '';
+    ap.value = empLabel(e);
+    const opt = e.dept && [...f.dept.options].find(o => o.value === e.dept || e.dept.includes(o.value));
+    if (opt) f.dept.value = opt.value;
+    showManual(false);
+    $('#applicant-hint').textContent = `${e.dept || ''}${e.email ? '　' + e.email : ''}`;
+    if (jump) f.item.focus();
+  };
+  const resolve = (jump) => {
+    const t = ap.value.trim();
+    if (!t) { f.applicant_id.value = ''; f.applicant_name.value = ''; f.applicant_email.value = ''; showManual(false); return; }
+    const e = resolveEmp(t);
+    if (e) return setEmp(e, jump);
+    // 通訊錄找不到：顯示姓名與 Email 讓使用者自行填寫
+    f.applicant_id.value = '';
+    if (!f.applicant_name.value || f.applicant_name.value !== t) { f.applicant_name.value = t; f.applicant_email.value = ''; }
+    showManual(true);
+    $('#applicant-hint').textContent = '通訊錄找不到此人，請確認姓名並填寫 Email';
+  };
+  // 從清單選取（值會完全等於某個選項）→ 立刻帶入並跳到「送測項目」
+  ap.addEventListener('input', () => { if (EMPS.some(e => empLabel(e) === ap.value)) resolve(true); });
+  ap.addEventListener('change', () => resolve(false));
+  ap.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); resolve(true); } });
+  if (editing && r.applicant_name && !r.applicant_id) showManual(true);
+  $('#reset')?.addEventListener('click', () => { f.reset(); ap.value = ''; showManual(false); $('#applicant-hint').textContent = '輸入姓名後從公司通訊錄清單選取'; });
   $('#submit').addEventListener('click', async () => {
-    if (!f.reportValidity()) return;
+    resolve(false);
+    if (!ap.reportValidity() || !f.reportValidity()) return;
     const body = Object.fromEntries(new FormData(f));
     body.notify_qa = f.notify_qa?.checked ? 'true' : '';
     const btn = $('#submit'); btn.disabled = true;

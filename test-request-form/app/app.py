@@ -74,6 +74,8 @@ MAX_UPLOAD_MB = int(c("server", "max_upload_mb", "50"))
 APPLY_DEPTS = [d.strip() for d in c("departments", "apply", "產品管理部,產品研發部").split(",") if d.strip()]
 QA_DEPT = c("departments", "qa", "產品驗證部")
 QA_DEPT_MATCH = [d.strip() for d in c("departments", "qa_match", QA_DEPT).split(",") if d.strip()]
+# 指定一定要收通知的驗證部同仁（AD 帳號或 Email 前綴，逗號分隔）
+QA_MEMBERS = [m.strip().lower() for m in c("departments", "qa_members", "").split(",") if m.strip()]
 QA_EXTRA_MAILS = [m.strip() for m in c("departments", "qa_extra_mails", "").split(",") if m.strip()]
 
 DIR_SOURCE = c("directory", "source", "csv").lower()          # ad / csv
@@ -205,8 +207,40 @@ def find_employee(emp_id):
     return None
 
 
+def _member_key(e):
+    acc = (e.get("account") or "").lower()
+    local = (e.get("email") or "").split("@")[0].lower()
+    return {acc, local} - {""}
+
+
 def is_qa(e):
+    if _member_key(e) & set(QA_MEMBERS):
+        return True
     return any(m == e.get("dept") or m in (e.get("dept") or "") for m in QA_DEPT_MATCH)
+
+
+def mail_domain():
+    for addr in [c("smtp", "from_addr")] + [e.get("email") or "" for e in load_employees()[:50]]:
+        if "@" in addr:
+            return addr.split("@", 1)[1]
+    return ""
+
+
+def qa_recipients():
+    """驗證部收件人：部門符合 + 指定同仁；指定同仁若通訊錄找不到，直接用 帳號@公司網域。"""
+    emps = load_employees()
+    mails = [e["email"] for e in emps if is_qa(e) and e.get("email")]
+    found = set()
+    for e in emps:
+        found |= _member_key(e)
+    dom = mail_domain()
+    for m in QA_MEMBERS:
+        if m not in found:
+            if "@" in m:
+                mails.append(m)
+            elif dom:
+                mails.append(f"{m}@{dom}")
+    return mails + QA_EXTRA_MAILS
 
 
 def sync_directory():
@@ -313,7 +347,7 @@ def mail_table(rows):
 
 
 def notify_qa_new(r):
-    qa = [e["email"] for e in load_employees() if is_qa(e)] + QA_EXTRA_MAILS
+    qa = qa_recipients()
     link = req_link(r["req_no"])
     html = f"""<div style='font-family:Microsoft JhengHei,Arial'>
 <p>產品驗證部 各位同仁好，</p>
@@ -416,10 +450,8 @@ def validate_apply(data):
     errs = []
     if data.get("dept") not in APPLY_DEPTS:
         errs.append(f"申請部門須為：{'、'.join(APPLY_DEPTS)}")
-    if not data.get("applicant_id"):
-        errs.append("請填寫送測人員員工編號")
     if not data.get("applicant_name"):
-        errs.append("請填寫送測人員姓名")
+        errs.append("請填寫送測人員")
     if not data.get("item"):
         errs.append("請填寫送測項目")
     em = data.get("applicant_email") or ""
@@ -435,6 +467,11 @@ def clean(data):
         out[k] = (str(v).strip() if v is not None else "")
     out["applicant_id"] = out["applicant_id"].upper()
     emp = find_employee(out["applicant_id"])
+    if not emp and not out["applicant_id"] and out["applicant_name"]:
+        same = [e for e in load_employees() if e["name"] == out["applicant_name"]]
+        if len(same) == 1:
+            emp = same[0]
+            out["applicant_id"] = emp["id"]
     if emp:  # 以通訊錄為準
         out["applicant_name"] = out["applicant_name"] or emp["name"]
         out["applicant_email"] = out["applicant_email"] or emp["email"]

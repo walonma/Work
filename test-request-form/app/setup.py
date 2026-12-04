@@ -107,6 +107,8 @@ apply = {st['apply']}
 qa = {st['qa']}
 ; 通訊錄「部門」欄位含有下列任一字串者，視為驗證部同仁（逗號分隔）
 qa_match = {st['qa_match']}
+; 一定要收新申請通知的同仁（AD 帳號或 Email 前綴，逗號分隔）
+qa_members = {st['qa_members']}
 qa_extra_mails = {st['qa_extra_mails']}
 
 [directory]
@@ -217,7 +219,9 @@ def step_directory(st, cp):
             info("AD 中的部門有：" + "、".join(list(depts)[:40]))
             st["qa_match"] = ask("請輸入驗證部在 AD 中的部門名稱", qa)
     match = [m.strip() for m in st["qa_match"].split(",") if m.strip()]
-    qa_people = [u for u in users if any(m in u["dept"] for m in match)]
+    members = {m.strip().lower() for m in st.get("qa_members", "").split(",") if m.strip()}
+    qa_people = [u for u in users if any(m in u["dept"] for m in match)
+                 or {u["account"].lower(), u["email"].split("@")[0].lower()} & members]
     ok(f"驗證部同仁 {len(qa_people)} 位，其中 {sum(1 for u in qa_people if u['email'])} 位有 Email："
        + "、".join(u["name"] for u in qa_people[:15]) + ("…" if len(qa_people) > 15 else ""))
 
@@ -464,6 +468,7 @@ def install():
         "qa": g(cp, "departments", "qa", "產品驗證部"),
         "qa_match": g(cp, "departments", "qa_match", "") or g(cp, "departments", "qa", "產品驗證部"),
         "qa_extra_mails": g(cp, "departments", "qa_extra_mails"),
+        "qa_members": g(cp, "departments", "qa_members", "raye.chen,rollin.liang,wei.tsai,cheng.jiang,allen"),
         "sp_folder": g(cp, "sharepoint", "folder_url"),
         "sp_upload": g(cp, "sharepoint", "upload_enabled", "false"),
         "sp_tenant": g(cp, "sharepoint", "tenant_id"),
