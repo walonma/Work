@@ -6,6 +6,8 @@
 - 送出後 EMAIL 通知產品驗證部全體同仁（含單號連結）
 - 產品驗證部：單筆或日期區間列印 / 匯出 Excel；填寫測試結果、上傳報告
 - 測試結果送出後 EMAIL 通知申請人（含單號連結）
+- 簽核流程：申請人員 → 測試部門主管/人員 → PM → 申請部門主管/人員，每關以個人簽核連結 EMAIL 通知，
+  全部簽核後 EMAIL 通知申請人，並保留完整簽核紀錄
 
 執行：  python app.py            （開發用）
        python app.py --prod     （正式用，waitress）
@@ -24,6 +26,7 @@ import urllib.parse
 import urllib.request
 import base64
 import logging
+import secrets
 from datetime import datetime, date
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -86,6 +89,31 @@ EMPLOYEE_CSV = os.path.join(BASE_DIR, c("directory", "employee_csv", "employees.
 
 SHAREPOINT_FOLDER_URL = c("sharepoint", "folder_url", "")
 
+# 表單選項
+DEFAULT_MODELS = "U2Diesel,U2Smart,U2Pro,U2ProS,U2SmartONE,U2MobileONE,U2MobileS,X1,A1,SPH,X1-Lite"
+MODELS = [m.strip() for m in c("form", "models", DEFAULT_MODELS).split(",") if m.strip()]
+URGENCIES = ["普通", "急件"]
+IMPACTS = [("軟體", "sw"), ("硬體", "hw"), ("機構", "me"), ("其他", "other")]
+IMPACT_KEYS = dict(IMPACTS)
+
+# 簽核：每一關由清單中任一人簽核即可（AD 帳號或 Email 前綴）
+APPROVAL_DEFAULTS = {
+    "qa_signers": ",".join(QA_MEMBERS) or "raye.lee,rollin.liang,wei.tsai,cheng.jiang,allen",
+    "pm_sw": "shelly.huang,lumi.chou", "pm_hw": "martin.chang,miranda.wang",
+    "pm_me": "martin.chang,miranda.wang", "pm_other": "walon.ma,zach.lin",
+    "mgr_sw": "tony.jiang,nick.hsiao", "mgr_hw": "tony.jiang,ron.tsai",
+    "mgr_me": "tony.jiang,cs.chen", "mgr_other": "tony.jiang",
+}
+
+
+def approval_list(key):
+    return [a.strip().lower() for a in c("approval", key, APPROVAL_DEFAULTS[key]).split(",") if a.strip()]
+
+
+STAGES = {0: "申請人員", 1: "測試部門主管/人員", 2: "PM", 3: "申請部門主管/人員"}
+STAGE_STATUS = {1: "待測試", 2: "PM簽核中", 3: "主管簽核中", 4: "已完成"}
+STATUSES = ["待測試", "PM簽核中", "主管簽核中", "已完成", "已退回"]
+
 os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
@@ -139,7 +167,54 @@ def init_db():
             detail    TEXT,
             at        TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS signoffs (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            req_no     TEXT NOT NULL,
+            round      INTEGER NOT NULL,
+            stage      INTEGER NOT NULL,
+            stage_name TEXT NOT NULL,
+            account    TEXT,
+            name       TEXT,
+            action     TEXT NOT NULL,        -- 送出 / 重新送出 / 測試完成 / 核准 / 退回
+            comment    TEXT,
+            at         TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sign_req ON signoffs(req_no);
+        CREATE TABLE IF NOT EXISTS sign_tokens (
+            token      TEXT PRIMARY KEY,
+            req_no     TEXT NOT NULL,
+            round      INTEGER NOT NULL,
+            stage      INTEGER NOT NULL,
+            account    TEXT,
+            name       TEXT,
+            email      TEXT,
+            created_at TEXT NOT NULL,
+            used_at    TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_tok_req ON sign_tokens(req_no);
+        CREATE TABLE IF NOT EXISTS attachments (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            req_no      TEXT NOT NULL,
+            kind        TEXT NOT NULL,       -- self_test：申請人自測報告
+            name        TEXT NOT NULL,
+            path        TEXT NOT NULL,
+            size        INTEGER,
+            uploaded_by TEXT,
+            at          TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_att_req ON attachments(req_no);
         """)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(requests)")}
+        new_cols = {"urgency": "TEXT DEFAULT '普通'", "fw_version": "TEXT", "pcba_version": "TEXT",
+                    "impact": "TEXT", "stage": "INTEGER DEFAULT 1", "round": "INTEGER DEFAULT 1"}
+        added = False
+        for col, typ in new_cols.items():
+            if col not in cols:
+                conn.execute(f"ALTER TABLE requests ADD COLUMN {col} {typ}")
+                added = True
+        if added:  # 舊版資料：已完成的單視為流程結束
+            conn.execute("UPDATE requests SET stage=4 WHERE status='已完成'")
+            conn.execute("UPDATE requests SET urgency='普通' WHERE urgency IS NULL")
 
 
 def now_str():
@@ -346,26 +421,123 @@ def mail_table(rows):
     return f"<table style='border-collapse:collapse;font-size:14px;font-family:Microsoft JhengHei,Arial'>{tr}</table>"
 
 
-def notify_qa_new(r):
-    qa = qa_recipients()
-    link = req_link(r["req_no"])
-    html = f"""<div style='font-family:Microsoft JhengHei,Arial'>
+FOOT = "<p style='color:#888;font-size:12px'>此信由送測申請系統自動發送，請勿直接回覆。</p></div>"
+
+
+def subj_prefix(r):
+    return "【急件】" if r.get("urgency") == "急件" else ""
+
+
+def versions_text(r):
+    parts = []
+    if r.get("fw_version"):
+        parts.append(f"F/W {r['fw_version']}")
+    if r.get("pcba_version"):
+        parts.append(f"PCBA {r['pcba_version']}")
+    if not parts and r.get("version"):
+        parts.append(r["version"])
+    return "　".join(parts)
+
+
+def request_rows(r):
+    urg = "<b style='color:#b42318'>急件</b>" if r.get("urgency") == "急件" else "普通"
+    rows = [('申請單號', r['req_no']), ('急件', urg), ('申請日期', r['req_date']), ('申請部門', esc(r['dept'])),
+            ('送測人員', esc(r['applicant_name'])), ('送測項目', esc(r['item'])),
+            ('影響屬性', esc(r.get('impact'))), ('機種', esc(r['model'])),
+            ('F/W 版本', esc(r.get('fw_version'))), ('PCBA 版本', esc(r.get('pcba_version')))]
+    if r.get("version"):
+        rows.append(('版本', esc(r['version'])))
+    rows.append(('說明', esc(r['description'])))
+    return rows
+
+
+def resolve_account(acc):
+    """AD 帳號 / Email 前綴 → {account, name, email}；通訊錄找不到時用 帳號@公司網域。"""
+    a = acc.strip().lower()
+    for e in load_employees():
+        if a in _member_key(e) or a == (e.get("email") or "").lower():
+            return {"account": a, "name": e["name"], "email": e.get("email") or ""}
+    dom = mail_domain()
+    return {"account": a, "name": a, "email": a if "@" in a else (f"{a}@{dom}" if dom else "")}
+
+
+def stage_signers(r, stage):
+    if stage == 1:
+        accs = approval_list("qa_signers")
+    else:
+        prefix = "pm_" if stage == 2 else "mgr_"
+        accs = []
+        for imp in [x for x in (r.get("impact") or "").split(",") if x]:
+            key = IMPACT_KEYS.get(imp)
+            if key:
+                accs += [a for a in approval_list(prefix + key) if a not in accs]
+        if not accs:  # 沒勾影響屬性時用「其他」
+            accs = approval_list(prefix + "other")
+    return [resolve_account(a) for a in accs]
+
+
+def issue_tokens(conn, r, stage):
+    """為該關每位簽核人產生個人簽核連結（同一輪同一關已存在就沿用）。"""
+    out = []
+    for p in stage_signers(r, stage):
+        row = conn.execute("SELECT token FROM sign_tokens WHERE req_no=? AND round=? AND stage=? AND account=?",
+                           (r["req_no"], r["round"], stage, p["account"])).fetchone()
+        tok = row["token"] if row else secrets.token_urlsafe(18)
+        if not row:
+            conn.execute("""INSERT INTO sign_tokens(token, req_no, round, stage, account, name, email, created_at)
+                            VALUES (?,?,?,?,?,?,?,?)""",
+                         (tok, r["req_no"], r["round"], stage, p["account"], p["name"], p["email"], now_str()))
+        out.append({**p, "token": tok})
+    return out
+
+
+def sign_link(no, token):
+    return f"{BASE_URL}/#/view/{no}?t={token}"
+
+
+def mail_stage(r, stage, signers, note=""):
+    """寄個人簽核連結給該關每位簽核人。"""
+    what = {1: "測試並填寫測試結果", 2: "PM 簽核", 3: "申請部門主管簽核"}[stage]
+    for p in signers:
+        link = sign_link(r["req_no"], p["token"])
+        extra = ""
+        if stage >= 2 and r.get("result"):
+            color = "#067647" if r["result"] == "PASS" else "#b42318"
+            extra = mail_table([('送測結果', f"<b style='color:{color}'>{r['result']}</b>"),
+                                ('測試結束日期', r.get('test_end_date') or ''),
+                                ('測試人員', esc(r.get('tester_name')))] +
+                               ([('FAIL 原因', esc(r.get('fail_reason')))] if r['result'] == 'FAIL' else []))
+        html = f"""<div style='font-family:Microsoft JhengHei,Arial'>
+<p>{esc(p['name'])} 您好，</p>
+<p>送測申請單 <b>{r['req_no']}</b> 需要您<b>{what}</b>。{note}</p>
+{mail_table(request_rows(r))}
+{('<p>測試結果：</p>' + extra) if extra else ''}
+<p style='margin:18px 0'><a href='{link}' style='background:#1f4e79;color:#fff;padding:10px 22px;border-radius:6px;text-decoration:none'>開啟申請單並{'填寫測試結果' if stage == 1 else '簽核'}</a></p>
+<p style='font-size:12px;color:#666'>此連結為您個人的簽核連結，請勿轉寄。<br>{link}</p>
+{FOOT}"""
+        send_mail_async([p["email"]], f"{subj_prefix(r)}[送測{('申請' if stage == 1 else '簽核')}] {r['req_no']} {r['item']}", html)
+
+
+def notify_qa_new(r, signers):
+    """新申請：簽核人收個人連結；其他驗證部同仁收一般通知。"""
+    mail_stage(r, 1, signers)
+    signer_mails = {p["email"].lower() for p in signers}
+    others = [m for m in qa_recipients() if m and m.lower() not in signer_mails]
+    if others:
+        link = req_link(r["req_no"])
+        html = f"""<div style='font-family:Microsoft JhengHei,Arial'>
 <p>產品驗證部 各位同仁好，</p>
-<p>{esc(r['dept'])} {esc(r['applicant_name'])} 已提出送測申請，單號 <b>{r['req_no']}</b>，內容如下：</p>
-{mail_table([('申請單號', r['req_no']), ('申請日期', r['req_date']), ('申請部門', esc(r['dept'])),
-             ('送測人員', f"{esc(r['applicant_name'])}（{esc(r['applicant_id'])}）"),
-             ('送測項目', esc(r['item'])), ('版本', esc(r['version'])), ('機種', esc(r['model'])),
-             ('說明', esc(r['description']))])}
-<p>查詢 / 填寫測試結果：<a href='{link}'>{link}</a></p>
-<p style='color:#888;font-size:12px'>此信由送測申請系統自動發送，請勿直接回覆。</p></div>"""
-    send_mail_async(qa, f"[送測申請] {r['req_no']} {r['item']} {r['version'] or ''}".strip(), html)
-    return len(set(qa))
+<p>{esc(r['dept'])} {esc(r['applicant_name'])} 已提出送測申請，單號 <b>{r['req_no']}</b>：</p>
+{mail_table(request_rows(r))}
+<p>查詢：<a href='{link}'>{link}</a></p>{FOOT}"""
+        send_mail_async(others, f"{subj_prefix(r)}[送測申請] {r['req_no']} {r['item']}", html)
+    return len(signers) + len(set(others))
 
 
 def notify_applicant_result(r):
     link = req_link(r["req_no"])
     color = "#067647" if r["result"] == "PASS" else "#b42318"
-    rows = [('申請單號', r['req_no']), ('送測項目', esc(r['item'])), ('版本', esc(r['version'])),
+    rows = [('申請單號', r['req_no']), ('送測項目', esc(r['item'])), ('版本', esc(versions_text(r))),
             ('機種', esc(r['model'])), ('測試結束日期', r['test_end_date']),
             ('送測結果', f"<b style='color:{color}'>{r['result']}</b>")]
     if r["result"] == "FAIL":
@@ -378,12 +550,42 @@ def notify_applicant_result(r):
         rows.append(('測試報告', f"<a href='{u}'>{esc(r['report_name'])}</a>"))
     html = f"""<div style='font-family:Microsoft JhengHei,Arial'>
 <p>{esc(r['applicant_name'])} 您好，</p>
-<p>您的送測申請 <b>{r['req_no']}</b> 已完成測試，結果為 <b style='color:{color}'>{r['result']}</b>。</p>
+<p>您的送測申請 <b>{r['req_no']}</b> 已完成測試，結果為 <b style='color:{color}'>{r['result']}</b>，接著進入 PM 與申請部門主管簽核。</p>
 {mail_table(rows)}
-<p>申請單連結：<a href='{link}'>{link}</a></p>
-<p style='color:#888;font-size:12px'>此信由送測申請系統自動發送，請勿直接回覆。</p></div>"""
-    to = [r["applicant_email"]]
-    send_mail_async(to, f"[送測結果 {r['result']}] {r['req_no']} {r['item']}", html)
+<p>申請單連結：<a href='{link}'>{link}</a></p>{FOOT}"""
+    send_mail_async([r["applicant_email"]], f"{subj_prefix(r)}[送測結果 {r['result']}] {r['req_no']} {r['item']}", html)
+
+
+def signoff_table_html(signs):
+    rows = "".join(f"<tr><td style='padding:5px 10px;border:1px solid #d0d5dd'>{esc(s['stage_name'])}</td>"
+                   f"<td style='padding:5px 10px;border:1px solid #d0d5dd'>{esc(s['name'])}</td>"
+                   f"<td style='padding:5px 10px;border:1px solid #d0d5dd'>{esc(s['action'])}</td>"
+                   f"<td style='padding:5px 10px;border:1px solid #d0d5dd'>{esc(s['comment'])}</td>"
+                   f"<td style='padding:5px 10px;border:1px solid #d0d5dd;white-space:nowrap'>{s['at']}</td></tr>"
+                   for s in signs)
+    th = "".join(f"<th style='padding:5px 10px;border:1px solid #d0d5dd;background:#f2f4f7'>{h}</th>"
+                 for h in ("關卡", "簽核人", "動作", "意見", "時間"))
+    return f"<table style='border-collapse:collapse;font-size:13px;font-family:Microsoft JhengHei,Arial'><tr>{th}</tr>{rows}</table>"
+
+
+def notify_applicant_done(r, signs):
+    link = req_link(r["req_no"])
+    html = f"""<div style='font-family:Microsoft JhengHei,Arial'>
+<p>{esc(r['applicant_name'])} 您好，</p>
+<p>您的送測申請 <b>{r['req_no']}</b>（{esc(r['item'])}）<b style='color:#067647'>已完成全部簽核</b>，送測結果：<b>{r.get('result') or ''}</b>。</p>
+<p>簽核紀錄：</p>{signoff_table_html(signs)}
+<p>申請單連結：<a href='{link}'>{link}</a></p>{FOOT}"""
+    send_mail_async([r["applicant_email"]], f"{subj_prefix(r)}[送測完成] {r['req_no']} {r['item']} 已完成全部簽核", html)
+
+
+def notify_applicant_rejected(r, who, stage_name, comment):
+    link = req_link(r["req_no"])
+    html = f"""<div style='font-family:Microsoft JhengHei,Arial'>
+<p>{esc(r['applicant_name'])} 您好，</p>
+<p>您的送測申請 <b>{r['req_no']}</b>（{esc(r['item'])}）在「{esc(stage_name)}」被 <b>{esc(who)}</b> <b style='color:#b42318'>退回</b>。</p>
+<p>退回原因：{esc(comment)}</p>
+<p>請開啟申請單修改後按「重新送出」：<a href='{link}'>{link}</a></p>{FOOT}"""
+    send_mail_async([r["applicant_email"]], f"{subj_prefix(r)}[送測退回] {r['req_no']} {r['item']}", html)
 
 
 # ---------------------------------------------------------------- SharePoint（選用）
@@ -438,12 +640,8 @@ def upload_to_sharepoint(local_path, filename):
 
 
 # ---------------------------------------------------------------- 工具
-FIELDS_EDITABLE = ["dept", "applicant_id", "applicant_name", "applicant_email",
-                   "item", "version", "model", "description"]
-
-
-def row_to_dict(r):
-    return dict(r) if r else None
+FIELDS_EDITABLE = ["dept", "applicant_id", "applicant_name", "applicant_email", "urgency",
+                   "item", "fw_version", "pcba_version", "model", "impact", "description"]
 
 
 def validate_apply(data):
@@ -454,6 +652,10 @@ def validate_apply(data):
         errs.append("請填寫送測人員")
     if not data.get("item"):
         errs.append("請填寫送測項目")
+    if not data.get("impact"):
+        errs.append("請勾選影響屬性")
+    if not data.get("model"):
+        errs.append("請選擇或輸入機種")
     em = data.get("applicant_email") or ""
     if em and not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", em):
         errs.append("Email 格式不正確")
@@ -464,8 +666,13 @@ def clean(data):
     out = {}
     for k in FIELDS_EDITABLE:
         v = data.get(k)
+        if isinstance(v, list):
+            v = ",".join(v)
         out[k] = (str(v).strip() if v is not None else "")
     out["applicant_id"] = out["applicant_id"].upper()
+    out["urgency"] = out["urgency"] if out["urgency"] in URGENCIES else "普通"
+    imp = [x.strip() for x in out["impact"].split(",") if x.strip() in IMPACT_KEYS]
+    out["impact"] = ",".join(i for i, _ in IMPACTS if i in imp)
     emp = find_employee(out["applicant_id"])
     if not emp and not out["applicant_id"] and out["applicant_name"]:
         same = [e for e in load_employees() if e["name"] == out["applicant_name"]]
@@ -496,13 +703,61 @@ def query_requests(args):
     if args.get("dept"):
         sql += " AND dept = ?"
         p.append(args["dept"])
+    if args.get("urgency"):
+        sql += " AND urgency = ?"
+        p.append(args["urgency"])
     if args.get("q"):
         kw = f"%{args['q'].strip()}%"
-        sql += " AND (item LIKE ? OR version LIKE ? OR model LIKE ? OR applicant_name LIKE ? OR applicant_id LIKE ? OR description LIKE ?)"
-        p += [kw] * 6
+        sql += (" AND (item LIKE ? OR version LIKE ? OR fw_version LIKE ? OR pcba_version LIKE ? OR model LIKE ?"
+                " OR applicant_name LIKE ? OR applicant_id LIKE ? OR description LIKE ? OR impact LIKE ?)")
+        p += [kw] * 9
     sql += " ORDER BY req_no DESC LIMIT 1000"
     with get_db() as conn:
         return [dict(r) for r in conn.execute(sql, p).fetchall()]
+
+
+def get_req(conn, no):
+    r = conn.execute("SELECT * FROM requests WHERE req_no=?", (no,)).fetchone()
+    return dict(r) if r else None
+
+
+def get_signs(conn, no):
+    return [dict(x) for x in conn.execute(
+        "SELECT round, stage, stage_name, account, name, action, comment, at FROM signoffs WHERE req_no=? ORDER BY id",
+        (no,)).fetchall()]
+
+
+def add_sign(conn, r, stage, who, action, comment=""):
+    conn.execute("""INSERT INTO signoffs(req_no, round, stage, stage_name, account, name, action, comment, at)
+                    VALUES (?,?,?,?,?,?,?,?,?)""",
+                 (r["req_no"], r["round"], stage, STAGES[stage], who.get("account", ""), who.get("name", ""),
+                  action, comment, now_str()))
+
+
+def check_token(conn, r, token, stage=None):
+    """回傳簽核人（dict）或 None：token 必須屬於這張單目前這一輪、目前這一關。"""
+    if not token:
+        return None
+    t = conn.execute("SELECT * FROM sign_tokens WHERE token=? AND req_no=?", (token, r["req_no"])).fetchone()
+    if not t or t["round"] != r["round"] or t["stage"] != r["stage"] or r["status"] == "已退回":
+        return None
+    if stage is not None and t["stage"] != stage:
+        return None
+    return dict(t)
+
+
+def applicant_who(r):
+    return {"account": r.get("applicant_id") or "", "name": r.get("applicant_name") or ""}
+
+
+def save_upload(file, no, prefix):
+    orig = os.path.basename(file.filename)
+    ext = os.path.splitext(orig)[1]
+    safe = secure_filename(os.path.splitext(orig)[0]) or "file"
+    path = f"{no}_{prefix}_{datetime.now():%H%M%S%f}_{safe}{ext}"
+    full = os.path.join(UPLOAD_DIR, path)
+    file.save(full)
+    return orig, path, full
 
 
 # ---------------------------------------------------------------- 路由
@@ -513,9 +768,11 @@ def index():
 
 @app.get("/api/config")
 def api_config():
+    flow = {k: [resolve_account(a)["name"] for a in approval_list(k)] for k in APPROVAL_DEFAULTS}
     return jsonify(apply_depts=APPLY_DEPTS, qa_dept=QA_DEPT, sharepoint_folder=SHAREPOINT_FOLDER_URL,
                    sharepoint_upload=sharepoint_enabled(), mail_enabled=mail_enabled(),
-                   max_upload_mb=MAX_UPLOAD_MB)
+                   max_upload_mb=MAX_UPLOAD_MB, models=MODELS, urgencies=URGENCIES,
+                   impacts=[i for i, _ in IMPACTS], statuses=STATUSES, stages=STAGES, flow=flow)
 
 
 @app.get("/api/employees")
@@ -556,14 +813,21 @@ def api_list():
 @app.get("/api/requests/<no>")
 def api_get(no):
     with get_db() as conn:
-        r = conn.execute("SELECT * FROM requests WHERE req_no=?", (no,)).fetchone()
+        r = get_req(conn, no)
         if not r:
             return jsonify(error="查無此單號"), 404
-        hist = [dict(h) for h in conn.execute(
+        r["history"] = [dict(h) for h in conn.execute(
             "SELECT action, detail, at FROM history WHERE req_no=? ORDER BY id", (no,)).fetchall()]
-    d = dict(r)
-    d["history"] = hist
-    return jsonify(d)
+        r["signoffs"] = get_signs(conn, no)
+        r["attachments"] = [dict(a) for a in conn.execute(
+            "SELECT id, kind, name, size, uploaded_by, at FROM attachments WHERE req_no=? ORDER BY id", (no,))]
+        me = check_token(conn, r, request.args.get("t"))
+    r["me"] = {"name": me["name"], "account": me["account"], "stage": me["stage"]} if me else None
+    # 目前這一關、以及之後各關的簽核人名單（顯示用）
+    r["signers"] = {st: [p["name"] for p in stage_signers(r, st)] for st in (1, 2, 3)}
+    r["signer_accounts"] = ([{"account": p["account"], "name": p["name"]} for p in stage_signers(r, r["stage"])]
+                            if r["stage"] in (1, 2, 3) and r["status"] != "已退回" else [])
+    return jsonify(r)
 
 
 @app.post("/api/requests")
@@ -579,9 +843,12 @@ def api_create():
             conn.execute("BEGIN IMMEDIATE")
             no, d, seq = next_req_no(conn, date.today())
             conn.execute(f"""INSERT INTO requests(req_no, req_date, seq, {', '.join(FIELDS_EDITABLE)},
-                             status, created_at, updated_at)
-                             VALUES (?,?,?,{','.join('?' * len(FIELDS_EDITABLE))},'待測試',?,?)""",
+                             status, stage, round, created_at, updated_at)
+                             VALUES (?,?,?,{','.join('?' * len(FIELDS_EDITABLE))},'待測試',1,1,?,?)""",
                          [no, d, seq] + [data[k] for k in FIELDS_EDITABLE] + [ts, ts])
+            r = get_req(conn, no)
+            add_sign(conn, r, 0, applicant_who(r), "送出")
+            signers = issue_tokens(conn, r, 1)
             log_history(conn, no, "新增", {"by": data["applicant_name"]})
             conn.execute("COMMIT")
         except ValueError as e:
@@ -590,9 +857,9 @@ def api_create():
         except Exception:
             conn.execute("ROLLBACK")
             raise
-        r = dict(conn.execute("SELECT * FROM requests WHERE req_no=?", (no,)).fetchone())
-        conn.close()
-    n = notify_qa_new(r)
+        finally:
+            conn.close()
+    n = notify_qa_new(r, signers)
     return jsonify(req_no=no, mailed_to=n, mail_enabled=mail_enabled(), link=req_link(no)), 201
 
 
@@ -604,33 +871,58 @@ def api_update(no):
     if errs:
         return jsonify(error="；".join(errs)), 400
     with db_lock, get_db() as conn:
-        old = conn.execute("SELECT * FROM requests WHERE req_no=?", (no,)).fetchone()
+        old = get_req(conn, no)
         if not old:
             return jsonify(error="查無此單號"), 404
-        if old["status"] == "已完成":
-            return jsonify(error="此單已完成測試，無法修改申請內容"), 409
+        if old["status"] not in ("待測試", "已退回"):
+            return jsonify(error="此單已測試完成並進入簽核，無法修改申請內容"), 409
         changes = {k: [old[k], data[k]] for k in FIELDS_EDITABLE if (old[k] or "") != data[k]}
         if changes:
             conn.execute(f"UPDATE requests SET {', '.join(k + '=?' for k in FIELDS_EDITABLE)}, updated_at=? WHERE req_no=?",
                          [data[k] for k in FIELDS_EDITABLE] + [now_str(), no])
             log_history(conn, no, "修改", changes)
-    if changes and str(body.get("notify_qa", "")).lower() in ("1", "true"):
-        with get_db() as conn:
-            notify_qa_new(dict(conn.execute("SELECT * FROM requests WHERE req_no=?", (no,)).fetchone()))
+    if changes and old["status"] == "待測試" and str(body.get("notify_qa", "")).lower() in ("1", "true"):
+        with db_lock, get_db() as conn:
+            r = get_req(conn, no)
+            signers = issue_tokens(conn, r, 1)
+        notify_qa_new(r, signers)
     return jsonify(ok=True, changed=list(changes.keys()))
+
+
+@app.post("/api/requests/<no>/resubmit")
+def api_resubmit(no):
+    """被退回的單，申請人修改後重新送出：整個流程重新開始。"""
+    with db_lock, get_db() as conn:
+        r = get_req(conn, no)
+        if not r:
+            return jsonify(error="查無此單號"), 404
+        if r["status"] != "已退回":
+            return jsonify(error="只有被退回的單可以重新送出"), 409
+        conn.execute("""UPDATE requests SET status='待測試', stage=1, round=round+1, result=NULL, fail_reason=NULL,
+                        tester_id=NULL, tester_name=NULL, test_end_date=NULL, completed_at=NULL, updated_at=?
+                        WHERE req_no=?""", (now_str(), no))
+        r = get_req(conn, no)
+        add_sign(conn, r, 0, applicant_who(r), "重新送出")
+        signers = issue_tokens(conn, r, 1)
+        log_history(conn, no, "重新送出", {"round": r["round"]})
+    n = notify_qa_new(r, signers)
+    return jsonify(ok=True, mailed_to=n)
 
 
 @app.post("/api/requests/<no>/result")
 def api_result(no):
+    """測試部門：填寫測試結果 = 測試部門簽核。需使用 EMAIL 中的個人簽核連結。"""
     f = request.form
     result = (f.get("result") or "").upper()
     end_date = (f.get("test_end_date") or "").strip()
     reason = (f.get("fail_reason") or "").strip()
-    tester_id = (f.get("tester_id") or "").strip().upper()
-    tester_name = (f.get("tester_name") or "").strip()
-    if tester_id and not tester_name:
-        emp = find_employee(tester_id)
-        tester_name = emp["name"] if emp else ""
+    with get_db() as conn:
+        old = get_req(conn, no)
+        if not old:
+            return jsonify(error="查無此單號"), 404
+        me = check_token(conn, old, f.get("t"), 1)
+    if not me:
+        return jsonify(error="請使用 EMAIL 中的個人簽核連結開啟本單再填寫（或按「寄簽核連結給我」）"), 403
     errs = []
     if result not in ("PASS", "FAIL"):
         errs.append("請勾選送測結果 PASS 或 FAIL")
@@ -638,12 +930,6 @@ def api_result(no):
         errs.append("請填寫測試結束日期")
     if result == "FAIL" and not reason:
         errs.append("結果為 FAIL 時必須填寫原因")
-    if not tester_id:
-        errs.append("請填寫測試人員員工編號")
-    with get_db() as conn:
-        old = conn.execute("SELECT * FROM requests WHERE req_no=?", (no,)).fetchone()
-    if not old:
-        return jsonify(error="查無此單號"), 404
     file = request.files.get("report")
     if (not file or not file.filename) and not old["report_path"] and not old["report_url"]:
         errs.append("請上傳測試報告")
@@ -652,13 +938,8 @@ def api_result(no):
 
     report_name, report_path, report_url, sp_msg = old["report_name"], old["report_path"], old["report_url"], ""
     if file and file.filename:
-        orig = os.path.basename(file.filename)
-        ext = os.path.splitext(orig)[1]
-        safe = secure_filename(os.path.splitext(orig)[0]) or "report"
+        orig, report_path, full = save_upload(file, no, "report")
         report_name = f"{no}_{orig}"
-        report_path = f"{no}_{datetime.now():%H%M%S}_{safe}{ext}"
-        full = os.path.join(UPLOAD_DIR, report_path)
-        file.save(full)
         report_url = ""
         if sharepoint_enabled():
             try:
@@ -669,17 +950,137 @@ def api_result(no):
                 sp_msg = f"SharePoint 上傳失敗，報告已保存在伺服器：{e}"
 
     with db_lock, get_db() as conn:
-        conn.execute("""UPDATE requests SET status='已完成', tester_id=?, tester_name=?, test_end_date=?,
-                        result=?, fail_reason=?, report_name=?, report_path=?, report_url=?,
-                        completed_at=?, updated_at=? WHERE req_no=?""",
-                     (tester_id, tester_name, end_date, result, reason if result == "FAIL" else "",
-                      report_name, report_path, report_url, now_str(), now_str(), no))
-        log_history(conn, no, "填寫測試結果", {"result": result, "by": tester_name or tester_id,
-                                           "report": report_name})
-        r = dict(conn.execute("SELECT * FROM requests WHERE req_no=?", (no,)).fetchone())
+        conn.execute("""UPDATE requests SET status='PM簽核中', stage=2, tester_id=?, tester_name=?, test_end_date=?,
+                        result=?, fail_reason=?, report_name=?, report_path=?, report_url=?, updated_at=?
+                        WHERE req_no=?""",
+                     (me["account"], me["name"], end_date, result, reason if result == "FAIL" else "",
+                      report_name, report_path, report_url, now_str(), no))
+        conn.execute("UPDATE sign_tokens SET used_at=? WHERE token=?", (now_str(), me["token"]))
+        r = get_req(conn, no)
+        add_sign(conn, r, 1, me, "測試完成", f"{result}" + (f"：{reason}" if result == "FAIL" else ""))
+        log_history(conn, no, "填寫測試結果", {"result": result, "by": me["name"], "report": report_name})
+        signers = issue_tokens(conn, r, 2)
     notify_applicant_result(r)
-    return jsonify(ok=True, sharepoint=sp_msg, mail_enabled=mail_enabled(),
-                   mailed_to=r["applicant_email"] or "")
+    mail_stage(r, 2, signers)
+    return jsonify(ok=True, sharepoint=sp_msg, mail_enabled=mail_enabled(), mailed_to=r["applicant_email"] or "",
+                   next=[p["name"] for p in signers])
+
+
+@app.post("/api/requests/<no>/sign")
+def api_sign(no):
+    """PM / 申請部門主管簽核：action = approve / reject"""
+    body = request.get_json(force=True) or {}
+    action = body.get("action")
+    comment = (body.get("comment") or "").strip()
+    if action not in ("approve", "reject"):
+        return jsonify(error="action 錯誤"), 400
+    if action == "reject" and not comment:
+        return jsonify(error="退回時請填寫原因"), 400
+    with db_lock, get_db() as conn:
+        r = get_req(conn, no)
+        if not r:
+            return jsonify(error="查無此單號"), 404
+        me = check_token(conn, r, body.get("t"))
+        if not me or me["stage"] not in (2, 3):
+            return jsonify(error="簽核連結已失效（可能已有其他人簽核），請重新整理頁面"), 403
+        stage = me["stage"]
+        conn.execute("UPDATE sign_tokens SET used_at=? WHERE token=?", (now_str(), me["token"]))
+        if action == "reject":
+            conn.execute("UPDATE requests SET status='已退回', updated_at=? WHERE req_no=?", (now_str(), no))
+            add_sign(conn, r, stage, me, "退回", comment)
+            log_history(conn, no, "退回", {"by": me["name"], "stage": STAGES[stage]})
+            r = get_req(conn, no)
+            nxt = None
+        else:
+            add_sign(conn, r, stage, me, "核准", comment)
+            log_history(conn, no, "核准", {"by": me["name"], "stage": STAGES[stage]})
+            if stage == 2:
+                conn.execute("UPDATE requests SET status='主管簽核中', stage=3, updated_at=? WHERE req_no=?",
+                             (now_str(), no))
+                r = get_req(conn, no)
+                nxt = issue_tokens(conn, r, 3)
+            else:
+                conn.execute("UPDATE requests SET status='已完成', stage=4, completed_at=?, updated_at=? WHERE req_no=?",
+                             (now_str(), now_str(), no))
+                r = get_req(conn, no)
+                nxt = []
+        signs = get_signs(conn, no)
+    if action == "reject":
+        notify_applicant_rejected(r, me["name"], STAGES[stage], comment)
+        return jsonify(ok=True, status=r["status"])
+    if nxt:
+        mail_stage(r, 3, nxt)
+    else:
+        notify_applicant_done(r, [s for s in signs if s["round"] == r["round"]])
+    return jsonify(ok=True, status=r["status"], next=[p["name"] for p in nxt])
+
+
+@app.post("/api/requests/<no>/remind")
+def api_remind(no):
+    """重寄目前這一關的簽核連結：指定 account 只寄給那個人（「寄簽核連結給我」），否則寄給該關所有人。"""
+    body = request.get_json(force=True) or {}
+    acc = (body.get("account") or "").strip().lower()
+    with db_lock, get_db() as conn:
+        r = get_req(conn, no)
+        if not r:
+            return jsonify(error="查無此單號"), 404
+        if r["status"] in ("已完成", "已退回") or r["stage"] not in (1, 2, 3):
+            return jsonify(error="此單目前不需要簽核"), 409
+        signers = issue_tokens(conn, r, r["stage"])
+    if acc:
+        signers = [p for p in signers if p["account"] == acc]
+        if not signers:
+            return jsonify(error="您不是這一關的簽核人"), 403
+    mail_stage(r, r["stage"], signers, "（重新寄送）")
+    return jsonify(ok=True, sent=[p["name"] for p in signers], mail_enabled=mail_enabled())
+
+
+@app.post("/api/requests/<no>/attachments")
+def api_attach(no):
+    with get_db() as conn:
+        r = get_req(conn, no)
+    if not r:
+        return jsonify(error="查無此單號"), 404
+    if r["status"] == "已完成":
+        return jsonify(error="此單已完成，無法再上傳附件"), 409
+    files = [f for f in request.files.getlist("files") if f and f.filename]
+    saved = []
+    with db_lock, get_db() as conn:
+        for f in files:
+            orig, path, full = save_upload(f, no, "att")
+            conn.execute("INSERT INTO attachments(req_no, kind, name, path, size, uploaded_by, at) VALUES (?,?,?,?,?,?,?)",
+                         (no, "self_test", orig, path, os.path.getsize(full), r["applicant_name"], now_str()))
+            saved.append(orig)
+        if saved:
+            log_history(conn, no, "上傳自測報告", {"files": saved})
+    return jsonify(ok=True, saved=saved)
+
+
+@app.get("/api/attachments/<int:aid>")
+def api_attach_get(aid):
+    with get_db() as conn:
+        a = conn.execute("SELECT * FROM attachments WHERE id=?", (aid,)).fetchone()
+    if not a:
+        abort(404)
+    return send_from_directory(UPLOAD_DIR, a["path"], as_attachment=True, download_name=a["name"])
+
+
+@app.delete("/api/attachments/<int:aid>")
+def api_attach_del(aid):
+    with db_lock, get_db() as conn:
+        a = conn.execute("SELECT a.*, r.status FROM attachments a JOIN requests r ON r.req_no=a.req_no WHERE a.id=?",
+                         (aid,)).fetchone()
+        if not a:
+            return jsonify(error="查無附件"), 404
+        if a["status"] not in ("待測試", "已退回"):
+            return jsonify(error="已進入簽核，無法刪除附件"), 409
+        conn.execute("DELETE FROM attachments WHERE id=?", (aid,))
+        log_history(conn, a["req_no"], "刪除自測報告", {"file": a["name"]})
+    try:
+        os.remove(os.path.join(UPLOAD_DIR, a["path"]))
+    except OSError:
+        pass
+    return jsonify(ok=True)
 
 
 @app.get("/api/requests/<no>/report")
@@ -701,12 +1102,28 @@ def api_export():
     wb = Workbook()
     ws = wb.active
     ws.title = "送測申請單"
-    cols = [("申請單號", "req_no", 13), ("申請日期", "req_date", 12), ("申請部門", "dept", 12),
-            ("送測人員編號", "applicant_id", 13), ("送測人員", "applicant_name", 10),
-            ("送測項目", "item", 24), ("版本", "version", 12), ("機種", "model", 14),
-            ("說明", "description", 40), ("狀態", "status", 9), ("測試人員", "tester_name", 10),
-            ("測試結束日期", "test_end_date", 13), ("送測結果", "result", 9),
-            ("FAIL 原因", "fail_reason", 30), ("測試報告", "report_name", 30), ("申請單連結", "_link", 40)]
+    cols = [("申請單號", "req_no", 13), ("急件", "urgency", 7), ("申請日期", "req_date", 12), ("申請部門", "dept", 12),
+            ("送測人員", "applicant_name", 14), ("送測項目", "item", 24), ("影響屬性", "impact", 14),
+            ("機種", "model", 14), ("F/W 版本", "fw_version", 12), ("PCBA 版本", "pcba_version", 12),
+            ("說明", "description", 40), ("自測報告", "_att", 26), ("狀態", "status", 11),
+            ("測試人員", "tester_name", 14), ("測試結束日期", "test_end_date", 13), ("送測結果", "result", 9),
+            ("FAIL 原因", "fail_reason", 30), ("測試報告", "report_name", 30),
+            ("測試部門簽核", "_s1", 22), ("PM 簽核", "_s2", 22), ("申請部門主管簽核", "_s3", 22),
+            ("申請單連結", "_link", 40)]
+    result_col = [k for _, k, _ in cols].index("result") + 1
+    all_signs = {}
+    with get_db() as conn:
+        for r in rows:
+            r["_att"] = "\n".join(a["name"] for a in conn.execute(
+                "SELECT name FROM attachments WHERE req_no=? ORDER BY id", (r["req_no"],)))
+            signs = get_signs(conn, r["req_no"])
+            all_signs[r["req_no"]] = signs
+            cur = [x for x in signs if x["round"] == r["round"]]
+            for st in (1, 2, 3):
+                last = [x for x in cur if x["stage"] == st]
+                r[f"_s{st}"] = f"{last[-1]['name']} {last[-1]['action']}\n{last[-1]['at']}" if last else ""
+            if not r.get("fw_version") and r.get("version"):
+                r["fw_version"] = r["version"]
     title = "送測申請單"
     a = request.args
     if a.get("from") or a.get("to"):
@@ -730,13 +1147,26 @@ def api_export():
             cell.border = Border(top=thin, bottom=thin, left=thin, right=thin)
             if cell.row > 3:
                 cell.alignment = Alignment(vertical="top", wrap_text=True)
-                if cell.column == 13 and cell.value:
+                if cell.column == result_col and cell.value:
                     cell.font = Font(bold=True, color="067647" if cell.value == "PASS" else "B42318")
                 if cell.column == len(cols) and cell.value:
                     cell.hyperlink = cell.value
                     cell.font = Font(color="0563C1", underline="single")
     ws.freeze_panes = "B4"
     ws.auto_filter.ref = f"A3:{ws.cell(row=3, column=len(cols)).column_letter}{ws.max_row}"
+    # 第二頁：完整簽核紀錄
+    ws2 = wb.create_sheet("簽核紀錄")
+    hdr = [("申請單號", 13), ("輪次", 6), ("關卡", 18), ("簽核人", 18), ("動作", 10), ("意見", 40), ("時間", 20)]
+    ws2.append([h for h, _ in hdr])
+    for i, (_, w) in enumerate(hdr, 1):
+        cell = ws2.cell(row=1, column=i)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="1F4E79")
+        ws2.column_dimensions[cell.column_letter].width = w
+    for no in [r["req_no"] for r in rows]:
+        for x in all_signs.get(no, []):
+            ws2.append([no, x["round"], x["stage_name"], x["name"], x["action"], x["comment"] or "", x["at"]])
+    ws2.freeze_panes = "A2"
     bio = io.BytesIO()
     wb.save(bio)
     bio.seek(0)

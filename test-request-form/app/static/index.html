@@ -63,6 +63,25 @@
   .muted{color:var(--muted)}
   .table-wrap{overflow-x:auto}
   .hist{font-size:13px;color:var(--muted);margin:0;padding-left:18px}
+  .b-flow{background:#f4ebff;color:#6941c6}
+  .b-urgent{background:#b42318;color:#fff}
+  .btn.danger{color:var(--fail);border-color:#fda29b}
+  .btn.danger:hover{background:var(--fail-bg)}
+  .link-btn{border:0;background:none;color:var(--fail);cursor:pointer;font:inherit;font-size:13px}
+  .radio.urgency label{border:1px solid var(--line);border-radius:6px;padding:4px 12px}
+  .radio.urgency label.urgent{color:var(--fail);font-weight:600}
+  .notice{background:var(--fail-bg);color:var(--fail);border-radius:8px;padding:10px 14px;margin-bottom:14px}
+  ul.att{margin:0 0 8px;padding-left:18px}
+  .flow{display:flex;align-items:stretch;gap:6px;flex-wrap:wrap}
+  .flow .arrow{align-self:center;color:var(--muted)}
+  .step{flex:1;min-width:150px;border:1px solid var(--line);border-radius:8px;padding:10px 12px;font-size:14px;background:#fff}
+  .step .st-title{font-size:12px;color:var(--muted);margin-bottom:4px}
+  .step.ok{border-color:#75e0a7;background:var(--pass-bg)}
+  .step.now{border-color:#6941c6;box-shadow:0 0 0 2px #e9d7fe}
+  .step.rej{border-color:#fda29b;background:var(--fail-bg)}
+  .remind{margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:14px}
+  .remind select{width:auto}
+  .sign-card{border-color:#6941c6;box-shadow:0 0 0 3px #f4ebff}
   #print-area{display:none}
 
   @media print{
@@ -83,6 +102,11 @@
     .p-list{width:100%;border-collapse:collapse;font-size:9pt}
     .p-list th,.p-list td{border:1px solid #000;padding:1.5mm 2mm;text-align:left;vertical-align:top}
     .p-list th{background:#eee}
+    .p-h3{text-align:center;font-size:13pt;margin:5mm 0 2mm}
+    .p-sign-table{width:100%;border-collapse:collapse;table-layout:fixed}
+    .p-sign-table th,.p-sign-table td{border:1px solid #000;padding:2mm;text-align:center;font-size:10.5pt}
+    .p-sign-table th{background:#eee}
+    .p-sign-table td{height:22mm;vertical-align:middle}
   }
 </style>
 </head>
@@ -98,7 +122,6 @@
 <div id="print-area"></div>
 <div id="toast"></div>
 <datalist id="emp-apply"></datalist>
-<datalist id="emp-qa"></datalist>
 
 <script>
 const $ = (s, el = document) => el.querySelector(s);
@@ -117,10 +140,21 @@ function toast(msg, err = false) {
   const t = $('#toast'); t.textContent = msg; t.className = err ? 'err' : ''; t.style.display = 'block';
   clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', err ? 7000 : 4500);
 }
+const STATUS_CLS = {'待測試': 'b-wait', 'PM簽核中': 'b-flow', '主管簽核中': 'b-flow', '已完成': 'b-done', '已退回': 'b-FAIL'};
 function statusBadge(r) {
-  if (r.status === '已完成') return `<span class="badge b-${esc(r.result)}">${esc(r.result)}</span>`;
-  return `<span class="badge b-wait">待測試</span>`;
+  let h = `<span class="badge ${STATUS_CLS[r.status] || 'b-wait'}">${esc(r.status)}</span>`;
+  if (r.result) h += ` <span class="badge b-${esc(r.result)}">${esc(r.result)}</span>`;
+  return h;
 }
+const urgentBadge = r => r.urgency === '急件' ? '<span class="badge b-urgent">急件</span>' : '';
+function versionsText(r) {
+  const p = [];
+  if (r.fw_version) p.push('F/W ' + r.fw_version);
+  if (r.pcba_version) p.push('PCBA ' + r.pcba_version);
+  if (!p.length && r.version) p.push(r.version);
+  return p.join('　');
+}
+const fmtSize = n => n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
 
 /* ---------- 通訊錄 ---------- */
 let EMPS = [];
@@ -139,55 +173,35 @@ function resolveEmp(text) {
 }
 async function loadDirectory() {
   try {
-    const all = await api('/api/employees');
-    EMPS = all;
-    $('#emp-apply').innerHTML = all.map(e => `<option value="${esc(empLabel(e))}">${esc(e.dept)}</option>`).join('');
-    let qa = await api('/api/employees?qa=1');
-    if (!qa.length) qa = all;
-    $('#emp-qa').innerHTML = qa.map(e => `<option value="${esc(e.id)}">${esc(e.name)}</option>`).join('');
+    EMPS = await api('/api/employees');
+    $('#emp-apply').innerHTML = EMPS.map(e => `<option value="${esc(empLabel(e))}">${esc(e.dept)}</option>`).join('');
   } catch (e) { console.warn(e); }
-}
-/** 輸入員工編號後自動帶出姓名 / Email / 部門 */
-function bindEmpLookup(idEl, nameEl, emailEl, deptEl) {
-  const run = async () => {
-    const id = idEl.value.trim();
-    if (!id) return;
-    // datalist 有時會帶入「編號」以外的字，只取第一段
-    idEl.value = id.split(/\s+/)[0].toUpperCase();
-    try {
-      const e = await api('/api/employees/' + encodeURIComponent(idEl.value));
-      nameEl.value = e.name;
-      if (emailEl) emailEl.value = e.email || '';
-      const opt = deptEl && e.dept && [...deptEl.options].find(o => o.value === e.dept || e.dept.includes(o.value));
-      if (opt) deptEl.value = opt.value;
-      idEl.dataset.found = '1';
-      nameEl.readOnly = true;
-      if (emailEl) emailEl.readOnly = !!e.email;
-    } catch {
-      idEl.dataset.found = '';
-      nameEl.readOnly = false;
-      if (emailEl) emailEl.readOnly = false;
-      toast('通訊錄查無此員工編號，請自行填寫姓名與 Email', true);
-    }
-  };
-  idEl.addEventListener('change', run);
 }
 
 /* ---------- 新增 / 修改 ---------- */
 async function renderForm(no) {
   const editing = !!no;
-  let r = {dept: CFG.apply_depts[0] || '', applicant_id: '', applicant_name: '', applicant_email: '',
-           item: '', version: '', model: '', description: ''};
+  let r = {dept: CFG.apply_depts[0] || '', applicant_id: '', applicant_name: '', applicant_email: '', urgency: '普通',
+           item: '', fw_version: '', pcba_version: '', model: '', impact: '', description: '', attachments: []};
   let previewNo = '';
   if (editing) {
     r = await api('/api/requests/' + encodeURIComponent(no));
-    if (r.status === '已完成') { toast('此單已完成測試，無法修改', true); location.hash = '#/view/' + no; return; }
+    if (!['待測試', '已退回'].includes(r.status)) { toast('此單已進入簽核，無法修改', true); location.hash = '#/view/' + no; return; }
+    if (!r.fw_version && r.version) r.fw_version = r.version;
   } else {
     try { previewNo = (await api('/api/next-no')).req_no; } catch {}
   }
+  const imps = (r.impact || '').split(',');
+  const returned = r.status === '已退回';
   $('#app').innerHTML = `
   <div class="card">
-    <h2>${editing ? '修改送測申請單' : '新增送測申請單'}</h2>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px">
+      <h2 style="margin:0">${editing ? (returned ? '修改並重新送出' : '修改送測申請單') : '新增送測申請單'}</h2>
+      <div class="radio urgency" id="urg">
+        ${CFG.urgencies.map(u => `<label class="${u === '急件' ? 'urgent' : ''}"><input type="radio" name="urgency" form="f" value="${u}" ${r.urgency === u ? 'checked' : ''}> ${u}</label>`).join('')}
+      </div>
+    </div>
+    ${returned ? `<div class="notice">此單被退回：${esc((r.signoffs || []).filter(s => s.action === '退回').slice(-1)[0]?.comment || '')}　修改後請按「重新送出」，流程會從測試部門重新開始。</div>` : ''}
     <div class="grid" style="margin-bottom:14px">
       <div><label>申請單號</label><input value="${esc(editing ? r.req_no : previewNo)}" readonly>
         <div class="hint">${editing ? '' : '預覽單號；正式單號於送出時產生（西元年月日＋2 碼流水號）'}</div></div>
@@ -207,18 +221,31 @@ async function renderForm(no) {
         <input name="applicant_email" type="email" value="${esc(r.applicant_email)}"></div>
       <div class="full"><label>送測項目 <span class="req">*</span></label>
         <input name="item" value="${esc(r.item)}" required placeholder="例：韌體功能驗證 / 墨水相容性測試"></div>
-      <div><label>版本</label><input name="version" value="${esc(r.version)}" placeholder="例：v1.2.3"></div>
-      <div><label>機種</label><input name="model" value="${esc(r.model)}" placeholder="例：X1 Lite"></div>
+      <div><label>機種 <span class="req">*</span></label>
+        <input name="model" list="models" value="${esc(r.model)}" required placeholder="下拉選擇或自行輸入">
+        <datalist id="models">${CFG.models.map(m => `<option value="${esc(m)}">`).join('')}</datalist></div>
+      <div><label>F/W 版本</label><input name="fw_version" value="${esc(r.fw_version)}" placeholder="例：v1.2.3"></div>
+      <div><label>PCBA 版本</label><input name="pcba_version" value="${esc(r.pcba_version)}" placeholder="例：Rev.B"></div>
+      <div class="full"><label>影響屬性 <span class="req">*</span>（可複選，決定 PM 與申請部門主管簽核人）</label>
+        <div class="radio" id="impacts">
+          ${CFG.impacts.map(i => `<label><input type="checkbox" name="impact" value="${i}" ${imps.includes(i) ? 'checked' : ''}> ${i}</label>`).join('')}
+        </div>
+        <div class="hint" id="flow-hint"></div></div>
       <div class="full"><label>說明</label>
         <textarea name="description" placeholder="測試重點、變更內容、注意事項…">${esc(r.description)}</textarea></div>
-      ${editing ? `<div class="full"><label style="display:flex;gap:6px;align-items:center;color:var(--text)">
+      <div class="full"><label>自測報告（附件，可多個檔案）</label>
+        ${(r.attachments || []).length ? `<ul class="att">${r.attachments.map(a => `<li><a href="/api/attachments/${a.id}">${esc(a.name)}</a>
+            <span class="muted">${fmtSize(a.size || 0)}</span> <button type="button" class="link-btn" data-del="${a.id}">刪除</button></li>`).join('')}</ul>` : ''}
+        <input type="file" name="files" multiple>
+        <div class="hint">單檔上限 ${CFG.max_upload_mb || 50}MB</div></div>
+      ${editing && !returned ? `<div class="full"><label style="display:flex;gap:6px;align-items:center;color:var(--text)">
         <input type="checkbox" name="notify_qa" style="width:auto"> 修改後重新 EMAIL 通知${esc(CFG.qa_dept)}</label></div>` : ''}
     </form>
     <div class="actions">
-      <button class="btn primary" id="submit">${editing ? '儲存修改' : '確定送出'}</button>
+      <button class="btn primary" id="submit">${editing ? (returned ? '儲存並重新送出' : '儲存修改') : '確定送出'}</button>
       ${editing ? `<a class="btn" href="#/view/${esc(r.req_no)}">取消</a>` : `<button class="btn" id="reset">清除</button>`}
     </div>
-    ${editing ? '' : `<p class="hint">送出後系統會 EMAIL 通知${esc(CFG.qa_dept)}所有同仁。${CFG.mail_enabled ? '' : '（目前郵件功能尚未啟用）'}</p>`}
+    ${editing ? '' : `<p class="hint">送出後系統會 EMAIL 通知${esc(CFG.qa_dept)}。${CFG.mail_enabled ? '' : '（目前郵件功能尚未啟用）'}</p>`}
   </div>`;
   const f = $('#f');
   const ap = $('#applicant');
@@ -248,21 +275,53 @@ async function renderForm(no) {
   ap.addEventListener('change', () => resolve(false));
   ap.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); resolve(true); } });
   if (editing && r.applicant_name && !r.applicant_id) showManual(true);
-  $('#reset')?.addEventListener('click', () => { f.reset(); ap.value = ''; showManual(false); $('#applicant-hint').textContent = '輸入姓名後從公司通訊錄清單選取'; });
+  // 依影響屬性顯示簽核人
+  const KEY = {'軟體': 'sw', '硬體': 'hw', '機構': 'me', '其他': 'other'};
+  const flowHint = () => {
+    const sel = [...f.querySelectorAll('input[name=impact]:checked')].map(x => KEY[x.value]);
+    const names = pre => [...new Set((sel.length ? sel : ['other']).flatMap(k => CFG.flow[pre + k] || []))].join('、');
+    $('#flow-hint').textContent = sel.length ? `簽核：測試部門（${(CFG.flow.qa_signers || []).join('、')}）→ PM（${names('pm_')}）→ 申請部門主管（${names('mgr_')}）` : '';
+  };
+  f.querySelectorAll('input[name=impact]').forEach(x => x.addEventListener('change', flowHint));
+  flowHint();
+  f.querySelectorAll('[data-del]').forEach(b => b.onclick = async () => {
+    if (!confirm('確定刪除這個附件？')) return;
+    try { await api('/api/attachments/' + b.dataset.del, {method: 'DELETE'}); b.closest('li').remove(); } catch (e) { toast(e.message, true); }
+  });
+  $('#reset')?.addEventListener('click', () => { f.reset(); ap.value = ''; showManual(false); flowHint(); $('#applicant-hint').textContent = '輸入姓名後從公司通訊錄清單選取'; });
   $('#submit').addEventListener('click', async () => {
     resolve(false);
     if (!ap.reportValidity() || !f.reportValidity()) return;
-    const body = Object.fromEntries(new FormData(f));
+    const imp = [...f.querySelectorAll('input[name=impact]:checked')].map(x => x.value);
+    if (!imp.length) return toast('請勾選影響屬性', true);
+    const fd = new FormData(f);
+    const body = {};
+    for (const k of ['dept', 'applicant_id', 'applicant_name', 'applicant_email', 'item', 'model', 'fw_version', 'pcba_version', 'description']) body[k] = fd.get(k) || '';
+    body.urgency = fd.get('urgency') || '普通';
+    body.impact = imp;
     body.notify_qa = f.notify_qa?.checked ? 'true' : '';
+    const files = f.files.files;
+    const upload = async (reqNo) => {
+      if (!files.length) return;
+      const u = new FormData();
+      for (const x of files) u.append('files', x);
+      await api(`/api/requests/${reqNo}/attachments`, {method: 'POST', body: u});
+    };
     const btn = $('#submit'); btn.disabled = true;
     try {
       if (editing) {
         const res = await api('/api/requests/' + r.req_no, {method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-        toast(res.changed.length ? '已儲存修改' : '內容沒有變更');
+        await upload(r.req_no);
+        if (returned) {
+          if (!confirm('確定重新送出？流程會從測試部門重新開始簽核。')) { btn.disabled = false; return; }
+          await api(`/api/requests/${r.req_no}/resubmit`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'});
+          toast('已重新送出，已通知' + CFG.qa_dept);
+        } else toast(res.changed.length || files.length ? '已儲存修改' : '內容沒有變更');
         location.hash = '#/view/' + r.req_no;
       } else {
         if (!confirm('確定送出送測申請？送出後將 EMAIL 通知' + CFG.qa_dept + '。')) { btn.disabled = false; return; }
         const res = await api('/api/requests', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+        try { await upload(res.req_no); } catch (e) { toast('申請已送出，但附件上傳失敗：' + e.message, true); }
         toast(`送出成功！申請單號 ${res.req_no}\n` + (res.mail_enabled ? `已通知 ${res.mailed_to} 位${CFG.qa_dept}同仁` : '（郵件功能未啟用，未寄出通知）'));
         location.hash = '#/view/' + res.req_no;
       }
@@ -270,7 +329,7 @@ async function renderForm(no) {
   });
 }
 
-/* ---------- 單筆檢視 + 測試結果 ---------- */
+/* ---------- 單筆檢視 + 測試結果 + 簽核 ---------- */
 function kv(rows) {
   return `<dl class="kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl>`;
 }
@@ -279,68 +338,135 @@ function reportLink(r) {
   if (r.report_path) return `<a href="/api/requests/${esc(r.req_no)}/report">${esc(r.report_name)}</a>`;
   return '<span class="muted">—</span>';
 }
-async function renderView(no) {
+function attList(r) {
+  const a = r.attachments || [];
+  return a.length ? a.map(x => `<a href="/api/attachments/${x.id}">${esc(x.name)}</a>`).join('<br>') : '<span class="muted">—</span>';
+}
+/** 簽核流程（依圖：申請人員 → 測試部門 → PM → 申請部門主管） */
+function flowSteps(r) {
+  const cur = (r.signoffs || []).filter(s => s.round === r.round);
+  const step = (st, title) => {
+    const last = cur.filter(s => s.stage === st).slice(-1)[0];
+    let cls = 'todo', body = '';
+    if (last) { cls = last.action === '退回' ? 'rej' : 'ok'; body = `<b>${esc(last.name)}</b><br>${esc(last.action)}<br><span class="muted">${esc(last.at.slice(0, 16))}</span>`; }
+    else if (r.stage === st && r.status !== '已退回') { cls = 'now'; body = `等待簽核<br><span class="muted">${esc((r.signers?.[st] || []).join('、'))}</span>`; }
+    else if (st > 0) body = `<span class="muted">${esc((r.signers?.[st] || []).join('、'))}</span>`;
+    return `<div class="step ${cls}"><div class="st-title">${title}</div><div>${body}</div></div>`;
+  };
+  return `<div class="flow">${step(0, '申請人員')}<span class="arrow">➜</span>${step(1, '測試部門主管/人員')}<span class="arrow">➜</span>${step(2, 'PM')}<span class="arrow">➜</span>${step(3, '申請部門主管/人員')}</div>`;
+}
+function signTable(r) {
+  const s = r.signoffs || [];
+  if (!s.length) return '';
+  return `<div class="table-wrap"><table class="list"><thead><tr><th>輪次</th><th>關卡</th><th>簽核人</th><th>動作</th><th>意見</th><th>時間</th></tr></thead><tbody>
+    ${s.map(x => `<tr><td>${x.round}</td><td>${esc(x.stage_name)}</td><td>${esc(x.name)}</td>
+      <td><span class="badge ${x.action === '退回' ? 'b-FAIL' : 'b-done'}">${esc(x.action)}</span></td><td>${esc(x.comment)}</td><td>${esc(x.at)}</td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+async function renderView(no, token) {
   let r;
-  try { r = await api('/api/requests/' + encodeURIComponent(no)); }
+  try { r = await api('/api/requests/' + encodeURIComponent(no) + (token ? '?t=' + encodeURIComponent(token) : '')); }
   catch (e) { $('#app').innerHTML = `<div class="card"><h2>查無單號 ${esc(no)}</h2><a class="btn" href="#/list">回查詢</a></div>`; return; }
-  const done = r.status === '已完成';
+  const me = r.me;
+  const editable = ['待測試', '已退回'].includes(r.status);
+  const tested = !!r.result;
+  const canTest = me && me.stage === 1;
+  const canSign = me && (me.stage === 2 || me.stage === 3);
   $('#app').innerHTML = `
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;gap:12px">
-      <div><div class="muted" style="font-size:13px">申請單號</div><div class="bigno">${esc(r.req_no)} ${statusBadge(r)}</div></div>
+      <div><div class="muted" style="font-size:13px">申請單號</div><div class="bigno">${esc(r.req_no)} ${urgentBadge(r)} ${statusBadge(r)}</div></div>
       <div class="actions" style="margin:0">
-        ${!done ? `<a class="btn" href="#/edit/${esc(r.req_no)}">✏️ 修改申請內容</a>` : ''}
+        ${editable ? `<a class="btn" href="#/edit/${esc(r.req_no)}">✏️ ${r.status === '已退回' ? '修改並重新送出' : '修改申請內容'}</a>` : ''}
         <button class="btn" id="print1">🖨️ 列印</button>
         <a class="btn" href="/api/export.xlsx?no=${encodeURIComponent(r.req_no)}">📊 存成 Excel</a>
         <button class="btn" id="copy">🔗 複製連結</button>
       </div>
     </div>
   </div>
+  ${canSign ? `
+  <div class="card sign-card">
+    <h2>✍️ ${esc(me.name)} 您好，請進行「${esc(CFG.stages[me.stage])}」簽核</h2>
+    <div><label>簽核意見（退回時必填）</label><textarea id="sign-comment" style="min-height:70px"></textarea></div>
+    <div class="actions">
+      <button class="btn primary" id="approve">✔ 核准</button>
+      <button class="btn danger" id="reject">✖ 退回</button>
+    </div>
+  </div>` : ''}
+  <div class="card">
+    <h2>簽核流程</h2>
+    ${flowSteps(r)}
+    ${!me && ['待測試', 'PM簽核中', '主管簽核中'].includes(r.status) ? `
+    <div class="remind">我是這一關的簽核人：
+      <select id="remind-who"><option value="">選擇您的名字</option>${(r.signer_accounts || []).map(p => `<option value="${esc(p.account)}">${esc(p.name)}</option>`).join('')}</select>
+      <button class="btn" id="remind">📧 寄簽核連結給我</button>
+      <span class="hint">簽核需使用 EMAIL 中的個人連結</span></div>` : ''}
+  </div>
   <div class="card">
     <h2>送測申請內容</h2>
-    ${kv([['申請日期', esc(r.req_date)], ['申請部門', esc(r.dept)],
-          ['送測人員', `${esc(r.applicant_name)}（${esc(r.applicant_id)}）${r.applicant_email ? ' ' + esc(r.applicant_email) : ''}`],
-          ['送測項目', esc(r.item)], ['版本', esc(r.version)], ['機種', esc(r.model)], ['說明', esc(r.description)]])}
+    ${kv([['急件', r.urgency === '急件' ? urgentBadge(r) : '普通'], ['申請日期', esc(r.req_date)], ['申請部門', esc(r.dept)],
+          ['送測人員', `${esc(r.applicant_name)}${r.applicant_id ? '（' + esc(r.applicant_id) + '）' : ''}${r.applicant_email ? ' ' + esc(r.applicant_email) : ''}`],
+          ['送測項目', esc(r.item)], ['影響屬性', esc((r.impact || '').replaceAll(',', '、'))], ['機種', esc(r.model)],
+          ['F/W 版本', esc(r.fw_version)], ['PCBA 版本', esc(r.pcba_version)],
+          ...(r.version ? [['版本（舊）', esc(r.version)]] : []),
+          ['說明', esc(r.description)], ['自測報告', attList(r)]])}
   </div>
   <div class="card" id="result-card">
     <h2>${esc(CFG.qa_dept)} 測試結果</h2>
-    ${done ? kv([['測試人員', `${esc(r.tester_name)}（${esc(r.tester_id)}）`], ['測試結束日期', esc(r.test_end_date)],
-                 ['送測結果', statusBadge(r)], ...(r.result === 'FAIL' ? [['FAIL 原因', esc(r.fail_reason)]] : []),
-                 ['測試報告', reportLink(r)], ['完成時間', esc(r.completed_at)]])
-             + `<div class="actions"><button class="btn" id="redo">重新填寫測試結果</button></div>` : ''}
-    <div id="result-form" style="${done ? 'display:none;margin-top:16px' : ''}">
-      <form id="rf" class="grid" autocomplete="off">
-        <div><label>測試人員 員工編號 <span class="req">*</span></label>
-          <input name="tester_id" list="emp-qa" value="${esc(r.tester_id)}" required></div>
-        <div><label>測試人員 姓名</label><input name="tester_name" value="${esc(r.tester_name)}"></div>
-        <div><label>測試結束日期 <span class="req">*</span></label>
-          <input name="test_end_date" type="date" value="${esc(r.test_end_date || today())}" required></div>
-        <div class="full"><label>送測結果 <span class="req">*</span></label>
-          <div class="radio">
-            <label><input type="radio" name="result" value="PASS" ${r.result === 'PASS' ? 'checked' : ''}> <b style="color:var(--pass)">PASS</b></label>
-            <label><input type="radio" name="result" value="FAIL" ${r.result === 'FAIL' ? 'checked' : ''}> <b style="color:var(--fail)">FAIL</b></label>
-          </div></div>
-        <div class="full" id="reason-box" style="display:${r.result === 'FAIL' ? 'block' : 'none'}">
-          <label>FAIL 原因 <span class="req">*</span></label>
-          <textarea name="fail_reason">${esc(r.fail_reason)}</textarea></div>
-        <div class="full"><label>測試報告上傳 ${r.report_path || r.report_url ? '（已有報告，重新上傳會取代）' : '<span class="req">*</span>'}</label>
-          <input name="report" type="file">
-          <div class="hint">單檔上限 ${CFG.max_upload_mb || 50}MB。報告存放位置：
-            ${CFG.sharepoint_folder ? `<a href="${esc(CFG.sharepoint_folder)}" target="_blank">SharePoint 測試報告資料夾</a>` : ''}
-            ${CFG.sharepoint_upload ? '（系統會自動上傳至此資料夾）' : '（目前報告存於本系統伺服器；亦可另存一份至此資料夾）'}</div></div>
-      </form>
-      <div class="actions"><button class="btn primary" id="rsubmit">確認送出</button></div>
-      <p class="hint">送出後系統會 EMAIL 通知申請人 ${esc(r.applicant_name)} 測試結果與申請單連結。</p>
-    </div>
+    ${tested ? kv([['測試人員', esc(r.tester_name)], ['測試結束日期', esc(r.test_end_date)],
+                 ['送測結果', `<span class="badge b-${esc(r.result)}">${esc(r.result)}</span>`], ...(r.result === 'FAIL' ? [['FAIL 原因', esc(r.fail_reason)]] : []),
+                 ['測試報告', reportLink(r)]]) : (canTest ? '' : '<p class="muted">尚未測試</p>')}
+    ${canTest ? `
+    <p><b>${esc(me.name)}</b> 您好，請填寫測試結果（送出即完成測試部門簽核）。</p>
+    <form id="rf" class="grid" autocomplete="off">
+      <div><label>測試結束日期 <span class="req">*</span></label>
+        <input name="test_end_date" type="date" value="${esc(r.test_end_date || today())}" required></div>
+      <div class="full"><label>送測結果 <span class="req">*</span></label>
+        <div class="radio">
+          <label><input type="radio" name="result" value="PASS"> <b style="color:var(--pass)">PASS</b></label>
+          <label><input type="radio" name="result" value="FAIL"> <b style="color:var(--fail)">FAIL</b></label>
+        </div></div>
+      <div class="full" id="reason-box" style="display:none">
+        <label>FAIL 原因 <span class="req">*</span></label>
+        <textarea name="fail_reason"></textarea></div>
+      <div class="full"><label>測試報告上傳 <span class="req">*</span></label>
+        <input name="report" type="file">
+        <div class="hint">單檔上限 ${CFG.max_upload_mb || 50}MB。報告存放位置：
+          ${CFG.sharepoint_folder ? `<a href="${esc(CFG.sharepoint_folder)}" target="_blank">SharePoint 測試報告資料夾</a>` : ''}
+          ${CFG.sharepoint_upload ? '（系統會自動上傳至此資料夾）' : '（目前報告存於本系統伺服器；亦可另存一份至此資料夾）'}</div></div>
+    </form>
+    <div class="actions"><button class="btn primary" id="rsubmit">確認送出</button></div>
+    <p class="hint">送出後 EMAIL 通知申請人測試結果，並通知 PM 簽核（${esc((r.signers?.[2] || []).join('、'))}）。</p>` : ''}
   </div>
+  <div class="card"><h2>簽核紀錄</h2>${signTable(r) || '<p class="muted">尚無紀錄</p>'}</div>
   ${r.history?.length ? `<div class="card"><h2>異動紀錄</h2><ul class="hist">${r.history.map(h =>
       `<li>${esc(h.at)}　${esc(h.action)}</li>`).join('')}</ul></div>` : ''}`;
 
   $('#print1').onclick = () => printForms([r]);
-  $('#copy').onclick = () => { navigator.clipboard?.writeText(location.origin + '/#/view/' + r.req_no); toast('已複製連結'); };
-  $('#redo')?.addEventListener('click', () => { $('#result-form').style.display = 'block'; $('#redo').style.display = 'none'; });
+  $('#copy').onclick = () => { navigator.clipboard?.writeText(location.origin + '/#/view/' + r.req_no); toast('已複製連結（不含個人簽核權限）'); };
+  $('#remind')?.addEventListener('click', async () => {
+    const acc = $('#remind-who').value;
+    if (!acc) return toast('請先選擇您的名字', true);
+    try {
+      const res = await api(`/api/requests/${r.req_no}/remind`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({account: acc})});
+      toast(res.mail_enabled ? `已寄出簽核連結給 ${res.sent.join('、')}，請到 Outlook 開啟` : '郵件功能未啟用，無法寄出');
+    } catch (e) { toast(e.message, true); }
+  });
+  const doSign = async (action) => {
+    const comment = $('#sign-comment').value.trim();
+    if (action === 'reject' && !comment) return toast('退回時請填寫原因', true);
+    if (!confirm(action === 'approve' ? '確定核准？' : '確定退回給申請人？')) return;
+    try {
+      const res = await api(`/api/requests/${r.req_no}/sign`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({t: token, action, comment})});
+      toast(action === 'reject' ? '已退回，已通知申請人' : (res.next?.length ? `已核准，已通知下一關：${res.next.join('、')}` : '已核准，流程完成，已通知申請人'));
+      renderView(r.req_no, token);
+    } catch (e) { toast(e.message, true); }
+  };
+  $('#approve')?.addEventListener('click', () => doSign('approve'));
+  $('#reject')?.addEventListener('click', () => doSign('reject'));
   const rf = $('#rf');
-  bindEmpLookup(rf.tester_id, rf.tester_name);
+  if (!rf) return;
   rf.querySelectorAll('input[name=result]').forEach(el => el.addEventListener('change', () => {
     $('#reason-box').style.display = rf.result.value === 'FAIL' ? 'block' : 'none';
   }));
@@ -349,11 +475,12 @@ async function renderView(no) {
     if (!rf.result.value) return toast('請勾選送測結果 PASS 或 FAIL', true);
     if (rf.result.value === 'FAIL' && !rf.fail_reason.value.trim()) return toast('結果為 FAIL 時必須填寫原因', true);
     if (!rf.report.files.length && !r.report_path && !r.report_url) return toast('請上傳測試報告', true);
-    if (!confirm(`確認送出測試結果 ${rf.result.value}？送出後將 EMAIL 通知申請人。`)) return;
+    if (!confirm(`確認送出測試結果 ${rf.result.value}？送出後將 EMAIL 通知申請人並送 PM 簽核。`)) return;
     const btn = $('#rsubmit'); btn.disabled = true; btn.textContent = '上傳中…';
+    const fd = new FormData(rf); fd.append('t', token);
     try {
-      const res = await api(`/api/requests/${r.req_no}/result`, {method: 'POST', body: new FormData(rf)});
-      toast('測試結果已送出' + (res.mail_enabled ? (res.mailed_to ? `，已通知 ${res.mailed_to}` : '，但申請人沒有 Email，未寄出') : '（郵件功能未啟用）')
+      const res = await api(`/api/requests/${r.req_no}/result`, {method: 'POST', body: fd});
+      toast('測試結果已送出' + (res.mail_enabled ? `，已通知申請人與 PM（${res.next.join('、')}）` : '（郵件功能未啟用）')
             + (res.sharepoint ? '\n' + res.sharepoint : ''));
       renderView(r.req_no);
     } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = '確認送出'; }
@@ -364,7 +491,7 @@ async function renderView(no) {
 let lastRows = [], lastQuery = {};
 function monthStart() { return today().slice(0, 8) + '01'; }
 async function renderList() {
-  const q = Object.assign({from: monthStart(), to: today(), no: '', q: '', status: '', dept: ''}, lastQuery);
+  const q = Object.assign({from: monthStart(), to: today(), no: '', q: '', status: '', dept: '', urgency: ''}, lastQuery);
   $('#app').innerHTML = `
   <div class="card">
     <h2>查詢送測申請單</h2>
@@ -373,8 +500,10 @@ async function renderList() {
       <div><label>申請日期 迄</label><input type="date" name="to" value="${esc(q.to)}"></div>
       <div><label>申請單號</label><input name="no" value="${esc(q.no)}" placeholder="可輸入部分單號"></div>
       <div><label>關鍵字</label><input name="q" value="${esc(q.q)}" placeholder="項目 / 版本 / 機種 / 人員"></div>
-      <div><label>狀態</label><select name="status">
-        ${[['', '全部'], ['待測試', '待測試'], ['已完成', '已完成']].map(([v, t]) => `<option value="${v}" ${q.status === v ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+      <div><label>狀態</label><select name="status"><option value="">全部</option>
+        ${CFG.statuses.map(v => `<option ${q.status === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+      <div><label>急件</label><select name="urgency"><option value="">全部</option>
+        ${CFG.urgencies.map(v => `<option ${q.urgency === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
       <div><label>申請部門</label><select name="dept"><option value="">全部</option>
         ${CFG.apply_depts.map(d => `<option ${q.dept === d ? 'selected' : ''}>${esc(d)}</option>`).join('')}</select></div>
     </form>
@@ -397,12 +526,12 @@ async function renderList() {
       $('#result').innerHTML = lastRows.length ? `
         <div class="muted" style="margin-bottom:8px">共 ${lastRows.length} 筆</div>
         <div class="table-wrap"><table class="list"><thead><tr>
-          <th>申請單號</th><th>申請日期</th><th>部門</th><th>送測人員</th><th>送測項目</th><th>版本</th><th>機種</th>
-          <th>狀態</th><th>測試結束</th><th>報告</th></tr></thead><tbody>
+          <th>申請單號</th><th>申請日期</th><th>部門</th><th>送測人員</th><th>送測項目</th><th>影響屬性</th><th>機種</th><th>版本</th>
+          <th>狀態</th><th>測試結束</th></tr></thead><tbody>
           ${lastRows.map(r => `<tr>
-            <td><a href="#/view/${esc(r.req_no)}">${esc(r.req_no)}</a></td><td>${esc(r.req_date)}</td><td>${esc(r.dept)}</td>
-            <td>${esc(r.applicant_name)}</td><td>${esc(r.item)}</td><td>${esc(r.version)}</td><td>${esc(r.model)}</td>
-            <td>${statusBadge(r)}</td><td>${esc(r.test_end_date)}</td><td>${r.report_name ? reportLink(r) : ''}</td></tr>`).join('')}
+            <td><a href="#/view/${esc(r.req_no)}">${esc(r.req_no)}</a> ${urgentBadge(r)}</td><td>${esc(r.req_date)}</td><td>${esc(r.dept)}</td>
+            <td>${esc(r.applicant_name)}</td><td>${esc(r.item)}</td><td>${esc((r.impact || '').replaceAll(',', '、'))}</td><td>${esc(r.model)}</td><td>${esc(versionsText(r))}</td>
+            <td>${statusBadge(r)}</td><td>${esc(r.test_end_date)}</td></tr>`).join('')}
         </tbody></table></div>` : '<span class="muted">查無資料</span>';
     } catch (e) { $('#result').textContent = e.message; }
   };
@@ -412,51 +541,74 @@ async function renderList() {
   $('#clr').onclick = () => { qf.from.value = ''; qf.to.value = ''; };
   $('#xl').onclick = () => { location.href = '/api/export.xlsx?' + params(); };
   $('#pl').onclick = () => lastRows.length ? printList(lastRows, qf.from.value, qf.to.value) : toast('沒有資料可列印', true);
-  $('#pd').onclick = () => lastRows.length ? printForms([...lastRows].reverse()) : toast('沒有資料可列印', true);
+  $('#pd').onclick = async () => {
+    if (!lastRows.length) return toast('沒有資料可列印', true);
+    const full = await Promise.all([...lastRows].reverse().map(r => api('/api/requests/' + r.req_no)));
+    printForms(full);
+  };
   search();
 }
 
 /* ---------- 列印 ---------- */
+function printSignCell(r, st) {
+  const last = (r.signoffs || []).filter(s => s.round === r.round && s.stage === st).slice(-1)[0];
+  return last ? `${esc(last.name)}<br><small>${esc(last.action)} ${esc(last.at.slice(0, 16))}</small>${last.comment ? '<br><small>' + esc(last.comment) + '</small>' : ''}` : '';
+}
 function printForms(rows) {
-  $('#print-area').innerHTML = rows.map(r => `
+  const box = c => c ? '☑' : '☐';
+  $('#print-area').innerHTML = rows.map(r => {
+    const imps = (r.impact || '').split(',');
+    const models = CFG.models.includes(r.model) ? CFG.models.map(m => `${box(m === r.model)}${esc(m)}`).join('　') + `　${box(false)}其他機種____`
+                 : CFG.models.map(m => `☐${esc(m)}`).join('　') + `　☑其他機種 <u>${esc(r.model)}</u>`;
+    return `
   <div class="p-form">
     <h1>送 測 申 請 單</h1>
-    <div class="p-meta"><span>申請單號：<b>${esc(r.req_no)}</b></span><span>申請日期：${esc(r.req_date)}</span></div>
+    <div class="p-meta"><span>申請單號：<b>${esc(r.req_no)}</b>　　${box(r.urgency !== '急件')} 普通　${box(r.urgency === '急件')} 急件</span><span>申請日期：${esc(r.req_date)}</span></div>
     <table class="p-table">
       <tr><th colspan="4" class="p-sec">申請內容（${esc(r.dept)}）</th></tr>
-      <tr><th>申請部門</th><td>${esc(r.dept)}</td><th>送測人員</th><td>${esc(r.applicant_name)}（${esc(r.applicant_id)}）</td></tr>
+      <tr><th>申請部門</th><td>${esc(r.dept)}</td><th>送測人員</th><td>${esc(r.applicant_name)}</td></tr>
       <tr><th>送測項目</th><td colspan="3">${esc(r.item)}</td></tr>
-      <tr><th>版本</th><td>${esc(r.version)}</td><th>機種</th><td>${esc(r.model)}</td></tr>
-      <tr><th>說明</th><td colspan="3" style="height:45mm">${esc(r.description)}</td></tr>
+      <tr><th>機種</th><td colspan="3" style="font-size:9.5pt">${models}</td></tr>
+      <tr><th>F/W 版本</th><td>${esc(r.fw_version || r.version)}</td><th>PCBA 版本</th><td>${esc(r.pcba_version)}</td></tr>
+      <tr><th>影響屬性</th><td colspan="3">${CFG.impacts.map(i => `${box(imps.includes(i))} ${i}`).join('　　')}</td></tr>
+      <tr><th>說明</th><td colspan="3" style="height:28mm">${esc(r.description)}</td></tr>
+      <tr><th>自測報告</th><td colspan="3">${(r.attachments || []).map(a => esc(a.name)).join('、')}</td></tr>
       <tr><th colspan="4" class="p-sec">測試結果（${esc(CFG.qa_dept)}）</th></tr>
       <tr><th>測試人員</th><td>${esc(r.tester_name)}</td><th>測試結束日期</th><td>${esc(r.test_end_date)}</td></tr>
-      <tr><th>送測結果</th><td colspan="3">${r.result === 'PASS' ? '☑' : '☐'} PASS　　${r.result === 'FAIL' ? '☑' : '☐'} FAIL</td></tr>
-      <tr><th>FAIL 原因</th><td colspan="3" style="height:30mm">${esc(r.fail_reason)}</td></tr>
+      <tr><th>送測結果</th><td colspan="3">${box(r.result === 'PASS')} PASS　　${box(r.result === 'FAIL')} FAIL</td></tr>
+      <tr><th>FAIL 原因</th><td colspan="3" style="height:18mm">${esc(r.fail_reason)}</td></tr>
       <tr><th>測試報告</th><td colspan="3">${esc(r.report_name)}</td></tr>
     </table>
-    <div class="p-sign"><span>申請人：__________</span><span>測試人員：__________</span><span>主管：__________</span></div>
-  </div>`).join('');
+    <h3 class="p-h3">簽核流程</h3>
+    <table class="p-sign-table">
+      <tr><th>申請部門主管 / 人員</th><th>PM</th><th>測試部門主管 / 人員</th><th>申請人員</th></tr>
+      <tr><td>${printSignCell(r, 3)}</td><td>${printSignCell(r, 2)}</td><td>${printSignCell(r, 1)}</td><td>${printSignCell(r, 0)}</td></tr>
+    </table>
+  </div>`;
+  }).join('');
   setTimeout(() => window.print(), 50);
 }
 function printList(rows, from, to) {
   $('#print-area').innerHTML = `<div class="p-form">
     <h1>送測申請單清單</h1>
     <div class="p-meta"><span>申請日期：${esc(from || '不限')} ～ ${esc(to || '不限')}</span><span>共 ${rows.length} 筆　列印日期：${today()}</span></div>
-    <table class="p-list"><thead><tr><th>申請單號</th><th>申請日期</th><th>部門</th><th>送測人員</th><th>送測項目</th>
-      <th>版本</th><th>機種</th><th>說明</th><th>結果</th><th>測試結束</th></tr></thead><tbody>
-      ${rows.map(r => `<tr><td>${esc(r.req_no)}</td><td>${esc(r.req_date)}</td><td>${esc(r.dept)}</td><td>${esc(r.applicant_name)}</td>
-        <td>${esc(r.item)}</td><td>${esc(r.version)}</td><td>${esc(r.model)}</td><td>${esc(r.description)}</td>
-        <td>${r.status === '已完成' ? esc(r.result) : '待測試'}</td><td>${esc(r.test_end_date)}</td></tr>`).join('')}
+    <table class="p-list"><thead><tr><th>申請單號</th><th>急件</th><th>申請日期</th><th>部門</th><th>送測人員</th><th>送測項目</th>
+      <th>影響屬性</th><th>機種</th><th>版本</th><th>結果</th><th>狀態</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td>${esc(r.req_no)}</td><td>${r.urgency === '急件' ? '急件' : ''}</td><td>${esc(r.req_date)}</td><td>${esc(r.dept)}</td><td>${esc(r.applicant_name)}</td>
+        <td>${esc(r.item)}</td><td>${esc((r.impact || '').replaceAll(',', '、'))}</td><td>${esc(r.model)}</td><td>${esc(versionsText(r))}</td>
+        <td>${esc(r.result)}</td><td>${esc(r.status)}</td></tr>`).join('')}
     </tbody></table></div>`;
   setTimeout(() => window.print(), 50);
 }
 
 /* ---------- 路由 ---------- */
 async function route() {
-  const [, page, arg] = (location.hash || '#/new').split('/');
+  const [path, query] = (location.hash || '#/new').split('?');
+  const [, page, arg] = path.split('/');
+  const token = new URLSearchParams(query || '').get('t') || '';
   document.querySelectorAll('nav a').forEach(a => a.classList.toggle('active', a.dataset.r === page || (page === 'view' && a.dataset.r === 'list')));
   try {
-    if (page === 'view' && arg) await renderView(decodeURIComponent(arg));
+    if (page === 'view' && arg) await renderView(decodeURIComponent(arg), token);
     else if (page === 'edit' && arg) await renderForm(decodeURIComponent(arg));
     else if (page === 'list') await renderList();
     else await renderForm();

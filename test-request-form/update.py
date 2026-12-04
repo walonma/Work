@@ -19,6 +19,25 @@ APP = os.path.join(ROOT, "app")
 CFG = os.path.join(APP, "config.ini")
 TASK = "TestRequestForm"
 NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+NEW_SECTIONS = """[form]
+; 機種下拉選單（逗號分隔，使用者也可以自行輸入其他機種）
+models = U2Diesel,U2Smart,U2Pro,U2ProS,U2SmartONE,U2MobileONE,U2MobileS,X1,A1,SPH,X1-Lite
+
+[approval]
+; 簽核流程：申請人員 → 測試部門主管/人員 → PM → 申請部門主管/人員
+; 每一關由清單中「任一人」簽核即可；填 AD 帳號或 Email 前綴，逗號分隔
+; 依「影響屬性」決定 PM 與申請部門主管（勾多個屬性時取聯集）
+qa_signers = raye.lee,rollin.liang,wei.tsai,cheng.jiang,allen
+pm_sw = shelly.huang,lumi.chou
+pm_hw = martin.chang,miranda.wang
+pm_me = martin.chang,miranda.wang
+pm_other = walon.ma,zach.lin
+mgr_sw = tony.jiang,nick.hsiao
+mgr_hw = tony.jiang,ron.tsai
+mgr_me = tony.jiang,cs.chen
+mgr_other = tony.jiang
+
+"""
 QA_MEMBERS_FIX = {"raye.chen": "raye.lee"}   # 更正先前設錯的帳號
 QA_MEMBERS_ADD = ["raye.lee", "rollin.liang", "wei.tsai", "cheng.jiang", "allen"]
 
@@ -85,6 +104,11 @@ def main():
                 txt = txt[:mm.end()] + line + txt[mm.end():]
             else:
                 txt += "\n[departments]\n" + line
+        # 新增的設定區段：機種清單、簽核流程
+        if "[approval]" not in txt:
+            pos = txt.find("[sharepoint]")
+            txt = (txt[:pos] + NEW_SECTIONS + txt[pos:]) if pos >= 0 else (txt.rstrip() + "\n\n" + NEW_SECTIONS)
+            ok("設定已加入：機種清單、簽核流程（簽核人可在 app\\config.ini 的 [approval] 修改）")
         with open(CFG, "w", encoding="utf-8") as fh:
             fh.write(txt)
         ok("設定已更新：驗證部指定收件同仁 " + ", ".join(QA_MEMBERS_ADD))

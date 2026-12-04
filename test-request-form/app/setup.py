@@ -135,6 +135,24 @@ password_enc = {st['smtp_password']}
 from_addr = {st['from_addr']}
 from_name = 送測申請系統
 
+[form]
+; 機種下拉選單（逗號分隔，使用者也可以自行輸入其他機種）
+models = {st['models']}
+
+[approval]
+; 簽核流程：申請人員 → 測試部門主管/人員 → PM → 申請部門主管/人員
+; 每一關由清單中「任一人」簽核即可；填 AD 帳號或 Email 前綴，逗號分隔
+; 依「影響屬性」決定 PM 與申請部門主管（勾多個屬性時取聯集）
+qa_signers = {st['qa_signers']}
+pm_sw = {st['pm_sw']}
+pm_hw = {st['pm_hw']}
+pm_me = {st['pm_me']}
+pm_other = {st['pm_other']}
+mgr_sw = {st['mgr_sw']}
+mgr_hw = {st['mgr_hw']}
+mgr_me = {st['mgr_me']}
+mgr_other = {st['mgr_other']}
+
 [sharepoint]
 folder_url = {st['sp_folder']}
 upload_enabled = {st['sp_upload']}
@@ -474,6 +492,16 @@ def install():
         "sp_tenant": g(cp, "sharepoint", "tenant_id"),
         "sp_client": g(cp, "sharepoint", "client_id"),
         "sp_secret": g(cp, "sharepoint", "client_secret"),
+        "models": g(cp, "form", "models", "U2Diesel,U2Smart,U2Pro,U2ProS,U2SmartONE,U2MobileONE,U2MobileS,X1,A1,SPH,X1-Lite"),
+        "qa_signers": g(cp, "approval", "qa_signers", "raye.lee,rollin.liang,wei.tsai,cheng.jiang,allen"),
+        "pm_sw": g(cp, "approval", "pm_sw", "shelly.huang,lumi.chou"),
+        "pm_hw": g(cp, "approval", "pm_hw", "martin.chang,miranda.wang"),
+        "pm_me": g(cp, "approval", "pm_me", "martin.chang,miranda.wang"),
+        "pm_other": g(cp, "approval", "pm_other", "walon.ma,zach.lin"),
+        "mgr_sw": g(cp, "approval", "mgr_sw", "tony.jiang,nick.hsiao"),
+        "mgr_hw": g(cp, "approval", "mgr_hw", "tony.jiang,ron.tsai"),
+        "mgr_me": g(cp, "approval", "mgr_me", "tony.jiang,cs.chen"),
+        "mgr_other": g(cp, "approval", "mgr_other", "tony.jiang"),
     }
     step_network(st, cp)
     step_directory(st, cp)
